@@ -62,9 +62,12 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   allowContinuous = true
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const codeReaderRef = useRef<BrowserMultiFormatReader | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const isScanningRef = useRef<boolean>(false);
+  const animFrameRef = useRef<number | null>(null);
+  const nativeEmptyAttemptsRef = useRef<number>(0);
   const lastScannedTimeRef = useRef<number>(0);
   const lastScannedCodeRef = useRef<string>('');
 
@@ -199,7 +202,7 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
     }
   };
 
-  // Initialize ZXing Reader with high-performance hints (TRY_HARDER disabled for max speed)
+  // Initialize ZXing Reader with high-performance hints
   const createConfiguredReader = (): BrowserMultiFormatReader => {
     const hints = new Map();
     const formats = [
@@ -214,11 +217,9 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
       BarcodeFormat.QR_CODE
     ];
     hints.set(DecodeHintType.POSSIBLE_FORMATS, formats);
-    // CRITICAL: Disable TRY_HARDER to prevent CPU lag & frame drops
-    hints.set(DecodeHintType.TRY_HARDER, false);
+    hints.set(DecodeHintType.TRY_HARDER, true);
 
     const reader = new BrowserMultiFormatReader(hints);
-    reader.timeBetweenDecodingAttempts = 40; // 40ms interval (~25fps scanning)
     return reader;
   };
 
@@ -348,9 +349,12 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
         }
       }
 
-      // 4. Attach stream to video element and play instantly
+      // 4. Attach stream to video element and play
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
+        videoRef.current.setAttribute('playsinline', 'true');
+        videoRef.current.setAttribute('webkit-playsinline', 'true');
+        videoRef.current.muted = true;
         await videoRef.current.play().catch(() => {});
 
         // Wait briefly if dimensions aren't ready yet
@@ -371,70 +375,105 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
           });
         }
 
-        // 5. High-Speed Detection Engine Selection
-        const hasNativeBarcodeDetector = 'BarcodeDetector' in window;
+        // 5. Dual Engine Canvas Processing (Works 100% on Android WebViews, Capacitor & Desktop)
+        if (!codeReaderRef.current) {
+          codeReaderRef.current = createConfiguredReader();
+        }
+        const codeReader = codeReaderRef.current;
 
-        if (hasNativeBarcodeDetector) {
-          // ENGINE A: Hardware-Accelerated Native BarcodeDetector (Instant GPU execution)
+        if (!canvasRef.current) {
+          canvasRef.current = document.createElement('canvas');
+        }
+        const canvas = canvasRef.current;
+
+        let nativeDetector: any = null;
+        if ('BarcodeDetector' in window) {
           try {
-            const barcodeDetector = new (window as any).BarcodeDetector({
+            nativeDetector = new (window as any).BarcodeDetector({
               formats: ['code_128', 'ean_13', 'ean_8', 'qr_code', 'upc_a', 'upc_e', 'code_39', 'code_93', 'itf']
             });
-
-            let isFrameProcessing = false;
-            const detectFrame = async () => {
-              if (!isScanningRef.current || !videoRef.current || videoRef.current.videoWidth === 0) return;
-              if (!isFrameProcessing) {
-                isFrameProcessing = true;
-                try {
-                  const barcodes = await barcodeDetector.detect(videoRef.current);
-                  if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
-                    handleBarcodeSuccess(barcodes[0].rawValue);
-                  }
-                } catch (e) {
-                  // Frame detect error ignore
-                } finally {
-                  isFrameProcessing = false;
-                }
-              }
-              if (isScanningRef.current) {
-                requestAnimationFrame(detectFrame);
-              }
-            };
-
-            requestAnimationFrame(detectFrame);
           } catch (e) {
-            console.warn('Native BarcodeDetector failed, falling back to ZXing:', e);
-          }
-        } else {
-          // ENGINE B: ZXing Reader Fallback (For browsers without native BarcodeDetector)
-          if (!codeReaderRef.current) {
-            codeReaderRef.current = createConfiguredReader();
-          }
-          const codeReader = codeReaderRef.current;
-
-          if (isScanningRef.current && videoRef.current && videoRef.current.videoWidth > 0) {
-            try {
-              const controlsPromise = codeReader.decodeFromVideoElement(
-                videoRef.current,
-                (result) => {
-                  if (!isScanningRef.current) return;
-                  if (result) {
-                    const text = result.getText();
-                    if (text) {
-                      handleBarcodeSuccess(text);
-                    }
-                  }
-                }
-              );
-              if (controlsPromise && typeof (controlsPromise as any).catch === 'function') {
-                (controlsPromise as any).catch(() => {});
-              }
-            } catch (decodeErr) {
-              console.warn('ZXing decodeFromVideoElement error:', decodeErr);
-            }
+            console.warn('Native BarcodeDetector initialization warning:', e);
           }
         }
+
+        nativeEmptyAttemptsRef.current = 0;
+        let isFrameBusy = false;
+
+        const scanFrame = async () => {
+          if (!isScanningRef.current || !videoRef.current) return;
+          const video = videoRef.current;
+
+          if (video.paused || video.ended || video.readyState < 2 || video.videoWidth === 0) {
+            if (isScanningRef.current) {
+              animFrameRef.current = requestAnimationFrame(scanFrame);
+            }
+            return;
+          }
+
+          if (!isFrameBusy) {
+            isFrameBusy = true;
+            try {
+              const vw = video.videoWidth;
+              const vh = video.videoHeight;
+              if (canvas.width !== vw || canvas.height !== vh) {
+                canvas.width = vw;
+                canvas.height = vh;
+              }
+
+              const ctx = canvas.getContext('2d', { willReadFrequently: true });
+              if (ctx) {
+                ctx.drawImage(video, 0, 0, vw, vh);
+
+                let detectedText: string | null = null;
+
+                // PASS A: Native BarcodeDetector on canvas (if available & responsive)
+                if (nativeDetector && nativeEmptyAttemptsRef.current < 12) {
+                  try {
+                    const barcodes = await nativeDetector.detect(canvas);
+                    if (barcodes && barcodes.length > 0 && barcodes[0]?.rawValue) {
+                      detectedText = barcodes[0].rawValue;
+                    } else {
+                      nativeEmptyAttemptsRef.current++;
+                    }
+                  } catch (natErr) {
+                    nativeEmptyAttemptsRef.current = 999;
+                  }
+                }
+
+                // PASS B: ZXing MultiFormat Reader on Canvas Frame
+                if (!detectedText && isScanningRef.current) {
+                  try {
+                    const result = await codeReader.decodeFromCanvas(canvas);
+                    if (result) {
+                      const text = result.getText();
+                      if (text) detectedText = text;
+                    }
+                  } catch (zxErr) {
+                    // Frame contains no valid barcode
+                  }
+                }
+
+                if (detectedText && isScanningRef.current) {
+                  handleBarcodeSuccess(detectedText);
+                }
+              }
+            } catch (err) {
+              console.warn('Scan frame processing error:', err);
+            } finally {
+              isFrameBusy = false;
+            }
+          }
+
+          if (isScanningRef.current) {
+            animFrameRef.current = requestAnimationFrame(scanFrame);
+          }
+        };
+
+        if (animFrameRef.current) {
+          cancelAnimationFrame(animFrameRef.current);
+        }
+        animFrameRef.current = requestAnimationFrame(scanFrame);
       }
     } catch (err: any) {
       if (err?.name === 'AbortError' || err?.message?.includes('interrupted')) {
@@ -464,6 +503,10 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
     setIsScanning(false);
     setIsTorchOn(false);
 
+    if (animFrameRef.current) {
+      cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+    }
     if (codeReaderRef.current) {
       try {
         codeReaderRef.current.reset();

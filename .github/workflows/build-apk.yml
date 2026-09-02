@@ -11,137 +11,64 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
       - name: Set up Java JDK
         uses: actions/setup-java@v4
         with:
           java-version: '21'
           distribution: 'temurin'
+
       - name: Install dependencies
         run: |
           npm ci || npm install
-          npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/share @capacitor/filesystem @capacitor/barcode-scanner@3.1.1
-      - name: Use native Android barcode scanner
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('src/components/CameraBarcodeScanner.tsx')
-          s = p.read_text(encoding='utf-8')
-          native_import = "import { CapacitorBarcodeScanner, CapacitorBarcodeScannerTypeHint } from '@capacitor/barcode-scanner';\n"
-          if "from '@capacitor/barcode-scanner'" not in s:
-              s = s.replace("import { BrowserMultiFormatReader, DecodeHintType, BarcodeFormat } from '@zxing/library';\n", "import { BrowserMultiFormatReader, DecodeHintType, BarcodeFormat } from '@zxing/library';\n" + native_import)
-          s = s.replace("}, [isOpen, selectedDeviceId]);", "}, [isOpen]);")
-          marker = "  const startCamera = async () => {\n    setError(null);\n    setIsScanning(true);\n    isScanningRef.current = true;\n"
-          native_block = """  const startCamera = async () => {
-    setError(null);
-    setIsScanning(true);
-    isScanningRef.current = true;
 
-    // Android: use the native Capacitor scanner instead of WebView decoding.
-    if ((window as any).Capacitor?.isNativePlatform?.()) {
-      try {
-        const result = await CapacitorBarcodeScanner.scanBarcode({
-          hint: CapacitorBarcodeScannerTypeHint.ALL,
-          scanInstructions: 'وجّه الكاميرا نحو الباركود',
-          scanButton: false,
-          scanText: 'مسح',
-          cameraDirection: 1,
-          android: { scanningLibrary: 'zxing' },
-        });
-        if (result?.ScanResult) handleBarcodeSuccess(result.ScanResult);
-      } catch (nativeError) {
-        console.warn('Native barcode scanner closed or failed:', nativeError);
-      } finally {
-        isScanningRef.current = false;
-        setIsScanning(false);
-      }
-      return;
-    }
-"""
-          if marker in s and "use the native Capacitor scanner" not in s:
-              s = s.replace(marker, native_block)
-          s = s.replace("const hasNativeBarcodeDetector = 'BarcodeDetector' in window;", "const hasNativeBarcodeDetector = 'BarcodeDetector' in window && !(window as any).Capacitor?.isNativePlatform?.();")
-          p.write_text(s, encoding='utf-8')
-          PY
-      - name: Fix Android export and print handlers
+      - name: Build Web Assets & Check Types
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('src/utils/excelUtils.ts')
-          s = p.read_text(encoding='utf-8')
-          if "@capacitor/share" not in s:
-              s = s.replace("import { formatRawBarcode } from './unitUtils';", "import { formatRawBarcode } from './unitUtils';\nimport { Filesystem, Directory } from '@capacitor/filesystem';\nimport { Share } from '@capacitor/share';\nimport { Capacitor } from '@capacitor/core';")
-          marker = "const formatExcelDate = (val: any): string => {"
-          helper = '''const saveWorkbookFile = async (workbook: XLSX.WorkBook, fileName: string): Promise<void> => {\n  if (!Capacitor.isNativePlatform()) {\n    XLSX.writeFile(workbook, fileName);\n    return;\n  }\n  const base64 = XLSX.write(workbook, { bookType: 'xlsx', type: 'base64' });\n  const result = await Filesystem.writeFile({ path: fileName, data: base64, directory: Directory.Cache });\n  await Share.share({ title: fileName, text: 'ملف Excel من تطبيق راما جارد', url: result.uri, dialogTitle: 'حفظ أو مشاركة ملف Excel' });\n};\n\n'''
-          if 'const saveWorkbookFile = async' not in s:
-              s = s.replace(marker, helper + marker)
-          s = s.replace('export const exportItemsToExcel = (items: Item[], fileName = \'قائمة_الأصناف.xlsx\') => {', 'export const exportItemsToExcel = async (items: Item[], fileName = \'قائمة_الأصناف.xlsx\') => {')
-          s = s.replace('export const exportAuditSessionToExcel = (session: AuditSession, fileName?: string) => {', 'export const exportAuditSessionToExcel = async (session: AuditSession, fileName?: string) => {')
-          s = s.replace('export const exportAllSessionsToExcel = (sessions: AuditSession[], fileName?: string) => {', 'export const exportAllSessionsToExcel = async (sessions: AuditSession[], fileName?: string) => {')
-          first = s.find('const saveWorkbookFile = async')
-          end = s.find('};', first)
-          if first >= 0 and end >= 0:
-              head, tail = s[:end+2], s[end+2:]
-              tail = tail.replace('XLSX.writeFile(workbook, fileName);', 'await saveWorkbookFile(workbook, fileName);')
-              tail = tail.replace('XLSX.writeFile(workbook, name);', 'await saveWorkbookFile(workbook, name);')
-              s = head + tail
-          p.write_text(s, encoding='utf-8')
+          npm run build
+          npm run lint
 
-          p = Path('src/utils/pdfUtils.ts')
-          s = p.read_text(encoding='utf-8')
-          if "@capacitor/share" not in s:
-              s = s.replace("import { isNativePlatform } from './nativeFilesystem';", "import { isNativePlatform } from './nativeFilesystem';\nimport { Filesystem, Directory } from '@capacitor/filesystem';\nimport { Share } from '@capacitor/share';\nimport { Capacitor } from '@capacitor/core';")
-          old = "    await html2pdf().set(opt).from(element).save();\n    return true;"
-          new = """    if (Capacitor.isNativePlatform()) {
-      const worker = html2pdf().set(opt).from(element);
-      const dataUri = await worker.outputPdf('datauristring');
-      const base64 = String(dataUri).split(',')[1] || '';
-      const result = await Filesystem.writeFile({ path: pdfFileName, data: base64, directory: Directory.Cache });
-      await Share.share({ title: pdfFileName, text: 'تقرير PDF من تطبيق راما جارد', url: result.uri, dialogTitle: 'حفظ أو مشاركة التقرير' });
-    } else {
-      await html2pdf().set(opt).from(element).save();
-    }
-    return true;"""
-          if old in s: s = s.replace(old, new)
-          p.write_text(s, encoding='utf-8')
-          PY
-      - name: Build Web Assets
-        run: npm run build
-      - name: TypeScript check
-        run: npm run lint
-      - name: Init Capacitor
-        run: npx cap init "Rama Gard" "com.ramagard.app" --web-dir dist || true
-      - name: Generate clean Android project
+      - name: Init Capacitor Project
+        run: |
+          npx cap init "Rama Gard" "com.ramagard.app" --web-dir dist || true
+
+      - name: Sync Capacitor Android
         run: |
           rm -rf android
           npx cap add android
           npx cap sync android
-      - name: Ensure camera permissions in generated Android manifest
+
+      - name: Configure Android Manifest Camera Permissions
         run: |
           python3 - <<'PY'
           from pathlib import Path
           p = Path('android/app/src/main/AndroidManifest.xml')
           s = p.read_text(encoding='utf-8')
-          camera = '    <uses-permission android:name="android.permission.CAMERA" />\n'
-          feature = '    <uses-feature android:name="android.hardware.camera.any" android:required="false" />\n'
-          autofocus = '    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />\n'
+          perms = '''    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+'''
           if 'android.permission.CAMERA' not in s:
-              s = s.replace('<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n', '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n' + camera)
-          if 'android.hardware.camera.any' not in s:
-              s = s.replace(camera, camera + feature + autofocus)
+              s = s.replace('<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n', '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n' + perms)
           p.write_text(s, encoding='utf-8')
           PY
-      - name: Build Android APK
+
+      - name: Build Android Debug APK
         run: |
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rama-gard-native-scanner
+          name: rama-gard-app-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
