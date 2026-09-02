@@ -44,20 +44,15 @@ jobs:
 
       - name: Configure Android Manifest Camera Permissions
         run: |
-          python3 - <<'PY'
+          python3 -c "
           from pathlib import Path
           p = Path('android/app/src/main/AndroidManifest.xml')
           s = p.read_text(encoding='utf-8')
-          perms = '''    <uses-permission android:name="android.permission.CAMERA" />
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-feature android:name="android.hardware.camera" android:required="false" />
-    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
-'''
+          perms = '    <uses-permission android:name=\"android.permission.CAMERA\" />\n    <uses-permission android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n    <uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />\n    <uses-feature android:name=\"android.hardware.camera.autofocus\" android:required=\"false\" />\n'
           if 'android.permission.CAMERA' not in s:
-              s = s.replace('<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n', '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n' + perms)
+              s = s.replace('<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n', '<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n' + perms)
           p.write_text(s, encoding='utf-8')
-          PY
+          "
 
       - name: Build Android Debug APK
         run: |
