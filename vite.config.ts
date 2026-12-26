@@ -3,46 +3,24 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import { defineConfig, Plugin } from 'vite';
 
-function geminiApiPlugin(): Plugin {
+function diskStorageApiPlugin(): Plugin {
   return {
-    name: 'gemini-api-plugin',
+    name: 'disk-storage-api-plugin',
     configureServer(server) {
-      server.middlewares.use('/api/search-by-image', async (req, res) => {
-        if (req.method !== 'POST') {
-          res.statusCode = 405;
-          res.end('Method Not Allowed');
-          return;
-        }
-
-        let body = '';
-        req.on('data', (chunk) => {
-          body += chunk;
-        });
-
-        req.on('end', async () => {
+      server.middlewares.use(async (req, res, next) => {
+        if ((req.url || '').startsWith('/api/storage/')) {
           try {
-            const data = JSON.parse(body || '{}');
-            const { imageBase64, catalogList } = data;
-            if (!imageBase64) {
-              res.statusCode = 400;
-              res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'لم يتم إرسال الصورة' }));
-              return;
-            }
-
-            const { recognizeItemFromImage } = await import('./src/server/geminiSearch');
-            const result = await recognizeItemFromImage(imageBase64, catalogList);
-
-            res.statusCode = 200;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ success: true, result }));
+            const { handleStorageApiMiddleware } = await import('./src/server/diskStorage');
+            await handleStorageApiMiddleware(req, res, next);
           } catch (err: any) {
-            console.error('Error in search-by-image handler:', err);
+            console.error('Error in disk-storage middleware:', err);
             res.statusCode = 500;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: err.message || 'حدث خطأ أثناء تحليل الصورة عبر الذكاء الاصطناعي.' }));
+            res.end(JSON.stringify({ success: false, error: err?.message || 'Storage middleware error' }));
           }
-        });
+          return;
+        }
+        next();
       });
     },
   };
@@ -54,7 +32,7 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
-      geminiApiPlugin(),
+      diskStorageApiPlugin(),
     ],
     resolve: {
       alias: {

@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android Store App (APK & Play AAB)
 
 on:
   push:
@@ -27,68 +27,150 @@ jobs:
         run: |
           npm ci || npm install
 
-      - name: Build Web Assets & Check Types
+      - name: Build Web Assets & Verify Types
         run: |
           npm run build
           npm run lint
 
-      - name: Init Capacitor Project
+      - name: Generate Native Android Project via Capacitor
         run: |
-          npx cap init "Rama Gard" "com.ramagard.app" --web-dir dist || true
-
-      - name: Sync Capacitor Android
-        run: |
+          cp android/app/src/main/AndroidManifest.xml /tmp/AndroidManifest.store.xml || true
           rm -rf android
           npx cap add android
           npx cap sync android
+          if [ -f /tmp/AndroidManifest.store.xml ]; then
+            cp /tmp/AndroidManifest.store.xml android/app/src/main/AndroidManifest.xml
+          fi
 
-      - name: Configure Android Manifest and Gradle Properties
+      - name: Generate Android Launcher Icons (mipmap-mdpi..xxxhdpi)
         run: |
-          python3 -c "
-          import re
+          python3 -m pip install --quiet pillow || sudo apt-get update && sudo apt-get install -y python3-pil
+          python3 - << 'EOF'
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          base_icon_path = Path('public/pwa-512x512.png')
+          fg_icon_path = Path('public/pwa-maskable-512x512.png')
+          res_dir = Path('android/app/src/main/res')
+
+          if base_icon_path.exists() and res_dir.exists():
+              base_img = Image.open(base_icon_path).convert('RGBA')
+              fg_img = Image.open(fg_icon_path).convert('RGBA') if fg_icon_path.exists() else base_img
+
+              densities = {
+                  'mipmap-mdpi': 48,
+                  'mipmap-hdpi': 72,
+                  'mipmap-xhdpi': 96,
+                  'mipmap-xxhdpi': 144,
+                  'mipmap-xxxhdpi': 192,
+              }
+
+              for folder, size in densities.items():
+                  out_dir = res_dir / folder
+                  out_dir.mkdir(parents=True, exist_ok=True)
+
+                  # Square launcher icon
+                  sq = base_img.resize((size, size), Image.Resampling.LANCZOS)
+                  sq.save(out_dir / 'ic_launcher.png', 'PNG')
+
+                  # Round launcher icon with circular mask
+                  mask = Image.new('L', (size, size), 0)
+                  draw = ImageDraw.Draw(mask)
+                  draw.ellipse((0, 0, size - 1, size - 1), fill=255)
+                  rnd = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+                  rnd.paste(sq, (0, 0), mask)
+                  rnd.save(out_dir / 'ic_launcher_round.png', 'PNG')
+
+                  # Adaptive foreground icon (108dp scaled ratio)
+                  fg_size = int(size * 108 / 48)
+                  fg = fg_img.resize((fg_size, fg_size), Image.Resampling.LANCZOS)
+                  fg.save(out_dir / 'ic_launcher_foreground.png', 'PNG')
+          EOF
+
+      - name: Configure Store Gradle Properties, SDK Versions & Optional Release Signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BUILD_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release-keystore.jks
+          fi
+
+          python3 - << 'EOF'
+          import os, re
           from pathlib import Path
 
-          # 1. Update AndroidManifest.xml permissions
+          # 1. Ensure Store HTTPS AndroidManifest.xml (preserve INTERNET/ACCESS_NETWORK_STATE for Firebase sync, strip cleartext)
           manifest_path = Path('android/app/src/main/AndroidManifest.xml')
           if manifest_path.exists():
               s = manifest_path.read_text(encoding='utf-8')
-              permissions = [
-                  '<uses-permission android:name=\"android.permission.CAMERA\" />',
-                  '<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />',
-                  '<uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />',
-                  '<uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />',
-                  '<uses-feature android:name=\"android.hardware.camera.autofocus\" android:required=\"false\" />'
-              ]
-              new_items = [p for p in permissions if p not in s]
-              if new_items:
-                  block = '\n'.join('    ' + item for item in new_items) + '\n'
-                  s = s.replace('<application', block + '    <application')
-                  manifest_path.write_text(s, encoding='utf-8')
+              if 'android.permission.INTERNET' not in s:
+                  s = s.replace('<application', '    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n\n    <application', 1)
+              s = s.replace('android:usesCleartextTraffic="true"', '')
+              manifest_path.write_text(s, encoding='utf-8')
 
-          # 2. Raise minSdkVersion to 26 for barcode scanner compatibility
+          # 2. Enforce Play Store compatible SDK levels (minSdk 26 for ML Kit, targetSdk 35)
           var_gradle = Path('android/variables.gradle')
           if var_gradle.exists():
               content = var_gradle.read_text(encoding='utf-8')
               content = re.sub(r'minSdkVersion\s*=\s*\d+', 'minSdkVersion = 26', content)
+              content = re.sub(r'compileSdkVersion\s*=\s*\d+', 'compileSdkVersion = 35', content)
+              content = re.sub(r'targetSdkVersion\s*=\s*\d+', 'targetSdkVersion = 35', content)
               var_gradle.write_text(content, encoding='utf-8')
 
           app_gradle = Path('android/app/build.gradle')
           if app_gradle.exists():
               content = app_gradle.read_text(encoding='utf-8')
               content = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 26', content)
-              app_gradle.write_text(content, encoding='utf-8')
-          "
+              run_num = os.environ.get('BUILD_RUN_NUMBER', '1') or '1'
+              content = re.sub(r'versionCode\s+\d+', f'versionCode {run_num}', content)
 
-      - name: Build Android Debug APK
+              if Path('android/app/release-keystore.jks').exists():
+                  signing_block = '''
+              signingConfigs {
+                  release {
+                      storeFile file("release-keystore.jks")
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                  }
+              }
+          '''
+                  content = content.replace('buildTypes {', signing_block + '\n    buildTypes {', 1)
+                  content = re.sub(
+                      r'(buildTypes\s*\{\s*release\s*\{)',
+                      r'\1\n            signingConfig signingConfigs.release',
+                      content,
+                      count=1
+                  )
+
+              app_gradle.write_text(content, encoding='utf-8')
+          EOF
+
+      - name: Build Direct Install APK & Google Play App Bundle (AAB)
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+          ./gradlew bundleRelease --no-daemon
 
-      - name: Upload APK Artifact
+      - name: Upload Direct APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rama-gard-app-debug
+          name: rama-pharmacy-android-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
+      - name: Upload Google Play Store AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rama-pharmacy-playstore-aab
+          path: android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error

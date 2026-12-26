@@ -1,5 +1,6 @@
 import localforage from 'localforage';
 import { PriceChangeRecord } from '../types';
+import { markSettingsUnsyncedLocally } from './storage';
 
 const PRICE_HISTORY_KEY = 'rama_price_history_log_v1';
 
@@ -79,6 +80,7 @@ export const logPriceChange = async (record: Omit<PriceChangeRecord, 'id' | 'tim
     localStorage.setItem(PRICE_HISTORY_KEY, JSON.stringify(updatedHistory));
   } catch (_) {}
 
+  markSettingsUnsyncedLocally();
   return fullRecord;
 };
 
@@ -111,6 +113,8 @@ export const logMultiplePriceChanges = async (
   try {
     localStorage.setItem(PRICE_HISTORY_KEY, JSON.stringify(updatedHistory));
   } catch (_) {}
+
+  markSettingsUnsyncedLocally();
 };
 
 /**
@@ -124,4 +128,5 @@ export const clearPriceHistory = async (): Promise<void> => {
   try {
     localStorage.removeItem(PRICE_HISTORY_KEY);
   } catch (_) {}
+  markSettingsUnsyncedLocally();
 };

@@ -27,9 +27,11 @@ import {
   Columns,
   Eye,
   ChevronDown,
-  User
+  User,
+  HelpCircle
 } from 'lucide-react';
 import { CameraBarcodeScanner } from './CameraBarcodeScanner';
+import { ScreenInstructionsModal } from './ScreenInstructionsModal';
 import { exportAuditSessionToExcel } from '../utils/excelUtils';
 import { exportElementToPDF, smartPrintOrExportPDF } from '../utils/pdfUtils';
 import { ReportHeader, ReportFooter, TableReportFooter, ReportHeaderSettingsModal } from './ReportHeader';
@@ -96,6 +98,7 @@ export const StockAudit: React.FC<StockAuditProps> = ({
   const deferredSearchTerm = React.useDeferredValue(searchTerm);
   const [selectedItem, setSelectedItem] = useState<Item | null>(null);
   const [showDropdown, setShowDropdown] = useState(false);
+  const [isInstructionsOpen, setIsInstructionsOpen] = useState(false);
 
   // Manual Expiry Date Input Auto-Formatter (e.g. 01012028 -> 01/01/2028)
   const handleManualDateInput = (val: string) => {
@@ -632,6 +635,16 @@ export const StockAudit: React.FC<StockAuditProps> = ({
               <h2 className="text-[11px] sm:text-xs font-black text-slate-900">رأس المستند (بيانات مستند الجرد)</h2>
             </div>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setIsInstructionsOpen(true)}
+            className="w-7 h-7 flex items-center justify-center bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-lg border border-indigo-200 transition cursor-pointer active:scale-95 shrink-0"
+            title="تعليمات شاشة الجرد الميداني"
+            aria-label="تعليمات شاشة الجرد الميداني"
+          >
+            <HelpCircle className="w-4 h-4" />
+          </button>
         </div>
 
         {/* Document Metadata & Column Location Form Fields Grid */}
@@ -2221,8 +2234,12 @@ export const StockAudit: React.FC<StockAuditProps> = ({
       {/* Camera Barcode Scanner Modal */}
       <CameraBarcodeScanner
         isOpen={isScannerOpen}
+        title="مسح الباركود - جرد الأصناف"
+        allowContinuous={false}
+        defaultContinuous={false}
         onClose={() => setIsScannerOpen(false)}
         onDetected={(scannedCode) => {
+          setIsScannerOpen(false);
           const cleanCode = scannedCode.trim();
           setSearchTerm(cleanCode);
           const lower = cleanCode.toLowerCase();
@@ -2252,6 +2269,13 @@ export const StockAudit: React.FC<StockAuditProps> = ({
         isOpen={isHeaderSettingsModalOpen}
         onClose={() => setIsHeaderSettingsModalOpen(false)}
         onSave={() => {}}
+      />
+
+      {/* Screen Instructions Modal */}
+      <ScreenInstructionsModal
+        isOpen={isInstructionsOpen}
+        onClose={() => setIsInstructionsOpen(false)}
+        screenKey="audit"
       />
 
     </div>

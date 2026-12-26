@@ -1,3 +1,5 @@
+import { markSettingsUnsyncedLocally } from './storage';
+
 export interface PermissionDefinition {
   key: string;
   label: string;
@@ -90,21 +92,78 @@ export const loadUserAccounts = (): UserAccount[] => {
     console.error('Error loading user accounts:', e);
   }
   // Fallback to initial users and save them
-  saveUserAccounts(INITIAL_USERS);
+  saveUserAccounts(INITIAL_USERS, false);
   return INITIAL_USERS;
 };
 
-export const saveUserAccounts = (users: UserAccount[]): void => {
+export const saveUserAccounts = (users: UserAccount[], syncToFile: boolean = true): void => {
   try {
     localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(users));
+    if (syncToFile) {
+      markSettingsUnsyncedLocally();
+    }
   } catch (e) {
     console.error('Error saving user accounts:', e);
   }
 };
 
+export const normalizeArabicDigits = (str: string): string => {
+  if (!str) return '';
+  const arabicDigits = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+  const persianDigits = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
+  let result = str.trim();
+  for (let i = 0; i < 10; i++) {
+    result = result.replace(new RegExp(arabicDigits[i], 'g'), i.toString());
+    result = result.replace(new RegExp(persianDigits[i], 'g'), i.toString());
+  }
+  return result;
+};
+
+export const normalizeLoginUsername = (input: string): string => {
+  if (!input) return 'admin';
+  const clean = input.trim().toLowerCase();
+
+  // Admin synonyms in Arabic, English, and user emails
+  const adminSynonyms = [
+    'admin', 'administrator', 'root', 'user', 'owner',
+    'مدير', 'المدير', 'مدير النظام', 'مدير_النظام', 'ادمن', 'أدمن', 'الادمن', 'الأدمن',
+    'alyzrymhmd700', 'alyzrymhmd700@gmail.com', 'صيدلية راما', 'صيدلية_راما', 'صيدلية', 'راما'
+  ];
+  if (
+    adminSynonyms.includes(clean) ||
+    clean.includes('مدير') ||
+    clean.includes('admin') ||
+    clean.includes('أدمن') ||
+    clean.includes('ادمن') ||
+    clean.includes('rama') ||
+    clean.includes('راما') ||
+    clean.includes('alyzrymhmd700')
+  ) {
+    return 'admin';
+  }
+
+  // Auditor synonyms in Arabic and English
+  const auditorSynonyms = [
+    'auditor', 'جرد', 'الجرد', 'مراقب', 'المراقب', 'مراقب مخزني', 'مراقب_مخزني', 'مسؤول الجرد', 'مسؤول_الجرد'
+  ];
+  if (auditorSynonyms.includes(clean) || clean.includes('جرد') || clean.includes('مراقب')) {
+    return 'auditor';
+  }
+
+  // Pharmacist synonyms
+  const pharmacistSynonyms = [
+    'pharmacist', 'صيدلي', 'الصيدلي', 'صيدلاني', 'الصيدلاني', 'صيدلي مناوب', 'صيدلي_مناوب'
+  ];
+  if (pharmacistSynonyms.includes(clean) || clean.includes('صيدل')) {
+    return 'pharmacist';
+  }
+
+  return clean;
+};
+
 export const getUserByUsername = (username: string): UserAccount | null => {
   const users = loadUserAccounts();
-  const clean = username.trim().toLowerCase();
+  const clean = normalizeLoginUsername(username);
   return users.find((u) => u.username.toLowerCase() === clean) || null;
 };
 
@@ -112,28 +171,42 @@ export const hasUserPermission = (
   currentUser: { username: string; role?: string; permissions?: string[] } | null,
   permissionKey: string
 ): boolean => {
+  // Fail-closed: unauthenticated or empty user has no permissions
   if (!currentUser || !currentUser.username) return false;
 
   const cleanUsername = currentUser.username.trim().toLowerCase();
 
-  // Master superadmin 'admin' always has 100% full access
-  if (cleanUsername === 'admin') {
+  // Master superadmin 'admin' or role containing 'مدير' has full access
+  if (
+    cleanUsername === 'admin' ||
+    cleanUsername === 'administrator' ||
+    cleanUsername === 'root' ||
+    currentUser.role === 'مدير النظام' ||
+    (currentUser.role && currentUser.role.includes('مدير'))
+  ) {
     return true;
   }
 
-  // Always look up latest saved account permissions from localStorage
+  // Prefer explicit session permissions (especially in Enterprise cloud RBAC mode)
+  if (currentUser.permissions && Array.isArray(currentUser.permissions)) {
+    return currentUser.permissions.includes(permissionKey);
+  }
+
+  // Look up saved local account permissions as secondary fallback
   const account = getUserByUsername(currentUser.username);
   if (account) {
-    if (account.username.trim().toLowerCase() === 'admin') return true;
+    if (
+      account.username.trim().toLowerCase() === 'admin' ||
+      account.role === 'مدير النظام' ||
+      (account.role && account.role.includes('مدير'))
+    ) {
+      return true;
+    }
     if (account.permissions && Array.isArray(account.permissions)) {
       return account.permissions.includes(permissionKey);
     }
   }
 
-  // Fallback to session permissions if account not found in local users
-  if (currentUser.permissions && Array.isArray(currentUser.permissions)) {
-    return currentUser.permissions.includes(permissionKey);
-  }
-
+  // Fail-closed by default
   return false;
 };

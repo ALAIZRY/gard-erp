@@ -376,3 +376,84 @@ export const itemMatchesQuery = (item: Item, query: string): boolean => {
   // EVERY token in the query must be found in the item's combined search text
   return queryTokens.every((token) => combinedSearchText.includes(token));
 };
+
+/**
+ * Fast and accurate lookup for an item by scanned barcode or item code.
+ * Checks primary barcode, alt barcodes, unit-specific barcodes, and item codes.
+ */
+export const findItemByScannedBarcode = (
+  items: Item[],
+  scannedInput: string
+): { item: Item; matchedUnit?: string; matchedBarcode?: string } | null => {
+  if (!scannedInput || !scannedInput.trim() || !items || items.length === 0) return null;
+  const raw = scannedInput.trim();
+  const lower = raw.toLowerCase();
+  const clean = lower.replace(/[\s\-_]/g, '');
+
+  // 1. Check unitDetails barcodes (allows returning specific unit)
+  for (const item of items) {
+    const unitDetails = item.unitDetails || (item as any).unitsDetails;
+    if (unitDetails && Array.isArray(unitDetails)) {
+      for (const ud of unitDetails) {
+        if (!ud) continue;
+        const bcs = getItemBarcodes({
+          ...item,
+          barcode: ud.barcode || '',
+          barcode1: ud.barcode1,
+          barcode2: ud.barcode2,
+          barcodes: ud.barcodes,
+          unitDetails: []
+        });
+        for (const b of bcs) {
+          const bClean = b.toLowerCase().replace(/[\s\-_]/g, '');
+          if (bClean === clean || b.toLowerCase() === lower) {
+            return { item, matchedUnit: ud.unit, matchedBarcode: b };
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Check all barcodes on each item
+  for (const item of items) {
+    const allBcs = getItemBarcodes(item);
+    for (const b of allBcs) {
+      const bClean = b.toLowerCase().replace(/[\s\-_]/g, '');
+      if (bClean === clean || b.toLowerCase() === lower) {
+        return { item, matchedBarcode: b };
+      }
+    }
+  }
+
+  // 3. Exact match against item code
+  for (const item of items) {
+    if (item.code) {
+      const codeClean = item.code.trim().toLowerCase().replace(/[\s\-_]/g, '');
+      if (codeClean === clean || item.code.trim().toLowerCase() === lower) {
+        return { item, matchedBarcode: item.code };
+      }
+    }
+  }
+
+  // 4. Fallback: fuzzy/partial barcode or code match
+  if (clean.length >= 4) {
+    for (const item of items) {
+      const allBcs = getItemBarcodes(item);
+      for (const b of allBcs) {
+        const bClean = b.toLowerCase().replace(/[\s\-_]/g, '');
+        if (bClean.includes(clean) || clean.includes(bClean)) {
+          return { item, matchedBarcode: b };
+        }
+      }
+      if (item.code) {
+        const codeClean = item.code.trim().toLowerCase().replace(/[\s\-_]/g, '');
+        if (codeClean.includes(clean)) {
+          return { item, matchedBarcode: item.code };
+        }
+      }
+    }
+  }
+
+  return null;
+};
+

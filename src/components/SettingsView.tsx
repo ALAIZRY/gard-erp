@@ -15,22 +15,56 @@ import {
   MapPin,
   Warehouse,
   HardDrive,
-  Code,
   Image as ImageIcon,
   Save,
   RotateCcw,
   SlidersHorizontal,
   ShieldCheck,
   FileText,
-  Share2
+  HelpCircle,
+  Link2,
+  Unlink,
+  FolderOpen,
+  FilePlus2,
+  Smartphone,
+  Cloud,
+  Copy,
+  Check,
+  Users,
+  Server
 } from 'lucide-react';
-import { parseExcelFile, downloadSampleTemplate, exportItemsToExcel } from '../utils/excelUtils';
-import { downloadStandaloneHTMLApp } from '../utils/htmlExport';
-import { exportFullOfflineBackup, importFullOfflineBackup, saveItemsAsync, saveAuditSessionsAsync, getDiskStorageInfo } from '../utils/storage';
+import { useEnterprise } from '../contexts/EnterpriseContext';
+import { SyncProviderMode } from '../types';
+import { validateApiBaseUrl } from '../utils/syncConfig';
+import { testApiEndpointConnection } from '../utils/outboxSync';
+import { ScreenInstructionsModal } from './ScreenInstructionsModal';
+import { parseExcelFileWithValidation, ExcelRejectedRow, downloadSampleTemplate, exportItemsToExcel } from '../utils/excelUtils';
+import {
+  exportFullOfflineBackup,
+  importFullOfflineBackup,
+  saveItemsAsync,
+  saveAuditSessionsAsync,
+  collectFullAppDataSnapshot,
+  applyFullAppDataSnapshot,
+  syncExtraSettingsManuallyNow,
+  getSettingsSyncState
+} from '../utils/storage';
+import {
+  LinkedFileStatus,
+  getLinkedFileStatus,
+  subscribeLinkedFileStatus,
+  initLinkedFileHandle,
+  createAndLinkLocalFile,
+  openAndLinkLocalFile,
+  requestLinkedFilePermission,
+  writePayloadToLinkedFile,
+  readPayloadFromLinkedFile,
+  setLinkedFileAutoSync,
+  unlinkLocalFile
+} from '../utils/linkedFileStorage';
 import {
   isFilesystemAvailable,
   isNativePlatform,
-  exportFullBackupToNativeFile,
   readItemsFromNativeFile,
   readSessionsFromNativeFile,
   listNativeBackupFiles
@@ -38,11 +72,18 @@ import {
 import {
   getReportHeaderSettings,
   saveReportHeaderSettings,
+  compressLogoImageFile,
   ReportHeaderSettings,
   DEFAULT_HEADER_SETTINGS
 } from './ReportHeader';
 
-import { UsersManagementView } from './UsersManagementView';
+const UsersManagementView = React.lazy(() =>
+  import('./UsersManagementView').then((m) => ({ default: m.UsersManagementView }))
+);
+import { DatabaseFoundationPanel } from './DatabaseFoundationPanel';
+import { CategoryImportModal } from './CategoryImportModal';
+import { UnitImportModal } from './UnitImportModal';
+import { FolderTree, Scale } from 'lucide-react';
 
 interface SettingsViewProps {
   currentItemsCount: number;
@@ -55,6 +96,7 @@ interface SettingsViewProps {
   initialSubTab?: 'import' | 'header' | 'backup' | 'users';
   currentUsername?: string;
   currentUser?: { username: string; role?: string; permissions?: string[] } | null;
+  onOpenEnterpriseConnect?: () => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -67,13 +109,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDataReload,
   initialSubTab = 'import',
   currentUsername,
-  currentUser
+  currentUser,
+  onOpenEnterpriseConnect
 }) => {
+  const {
+    isEnterpriseMode,
+    activeOrg,
+    orgMembers,
+    syncStatus,
+    pushSettingsToOrg,
+    syncConfig,
+    updateSyncConfig,
+    storageStats,
+    isFlushingOutbox,
+    triggerOutboxSync
+  } = useEnterprise();
   const [activeSubTab, setActiveSubTab] = useState<'import' | 'header' | 'backup' | 'users'>(initialSubTab);
+  const [copiedOrgId, setCopiedOrgId] = useState(false);
+  const [isInstructionsOpen, setIsInstructionsOpen] = useState(false);
+
+  // Offline-First API Endpoint & Branch Sync Configuration States
+  const [cfgProvider, setCfgProvider] = useState<SyncProviderMode>(syncConfig.syncProvider);
+  const [cfgApiUrl, setCfgApiUrl] = useState(syncConfig.apiBaseUrl);
+  const [cfgBranchId, setCfgBranchId] = useState(syncConfig.branchId);
+  const [cfgBatchSize, setCfgBatchSize] = useState(String(syncConfig.batchSize));
+  const [cfgAutoSync, setCfgAutoSync] = useState(syncConfig.autoSyncEnabled);
+  const [cfgToken, setCfgToken] = useState(syncConfig.apiAuthToken || '');
+  const [cfgFeedback, setCfgFeedback] = useState<{ type: 'success' | 'error' | 'warning'; text: string } | null>(null);
+  const [isTestingApi, setIsTestingApi] = useState(false);
+
+  useEffect(() => {
+    setCfgProvider(syncConfig.syncProvider);
+    setCfgApiUrl(syncConfig.apiBaseUrl);
+    setCfgBranchId(syncConfig.branchId);
+    setCfgBatchSize(String(syncConfig.batchSize));
+    setCfgAutoSync(syncConfig.autoSyncEnabled);
+    setCfgToken(syncConfig.apiAuthToken || '');
+  }, [syncConfig.syncProvider, syncConfig.apiBaseUrl, syncConfig.branchId, syncConfig.batchSize, syncConfig.autoSyncEnabled, syncConfig.apiAuthToken]);
 
   // Excel Import States
   const [file, setFile] = useState<File | null>(null);
   const [previewItems, setPreviewItems] = useState<Item[]>([]);
+  const [rejectedExcelRows, setRejectedExcelRows] = useState<ExcelRejectedRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [importMode, setImportMode] = useState<'replace' | 'append'>('replace');
@@ -90,34 +167,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // Native Filesystem States
   const [nativeStatusMsg, setNativeStatusMsg] = useState<string | null>(null);
   const [nativeFileList, setNativeFileList] = useState<string[]>([]);
-  const [diskStorageInfo, setDiskStorageInfo] = useState<any>(null);
+
+  // Browser Direct Local File Link States (Desktop fallback only when not running as Store APK)
+  const [linkedFileStatus, setLinkedFileStatus] = useState<LinkedFileStatus>(getLinkedFileStatus());
+  const [linkedFileMsg, setLinkedFileMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [isLinkedFileBusy, setIsLinkedFileBusy] = useState(false);
+
+  // Manual Settings Sync States
+  const [settingsSyncState, setSettingsSyncState] = useState(getSettingsSyncState());
+  const [isManualSettingsSyncing, setIsManualSettingsSyncing] = useState(false);
+  const [manualSettingsSyncMsg, setManualSettingsSyncMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
+  const [isUnitModalOpen, setIsUnitModalOpen] = useState(false);
+
+  useEffect(() => {
+    setActiveSubTab(initialSubTab);
+  }, [initialSubTab]);
 
   useEffect(() => {
     setHeaderConfig(getReportHeaderSettings());
     if (isFilesystemAvailable()) {
       listNativeBackupFiles().then(setNativeFileList).catch(() => {});
     }
-    getDiskStorageInfo().then(info => {
-      if (info && info.success) {
-        setDiskStorageInfo(info);
-      }
-    }).catch(() => {});
+    if (!isNativePlatform()) {
+      initLinkedFileHandle().catch(() => {});
+    }
+    const unsubscribe = subscribeLinkedFileStatus(setLinkedFileStatus);
+
+    const handleSettingsSyncEvent = () => {
+      setSettingsSyncState(getSettingsSyncState());
+    };
+    const handleRemoteSettingsEvent = () => {
+      setHeaderConfig(getReportHeaderSettings());
+    };
+    window.addEventListener('rama-settings-sync-change', handleSettingsSyncEvent);
+    window.addEventListener('rama-org-settings-updated', handleRemoteSettingsEvent);
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener('rama-settings-sync-change', handleSettingsSyncEvent);
+      window.removeEventListener('rama-org-settings-updated', handleRemoteSettingsEvent);
+    };
   }, []);
 
   // Handle Capacitor Filesystem Native Save
   const handleSaveToNativeFileSystem = async () => {
-    setNativeStatusMsg('جاري تحفيظ البيانات في ملفات الجهاز الداخلية (Native Filesystem)...');
+    setNativeStatusMsg('جاري تحفيظ البيانات في مجلد InventoryApp وفي ذاكرة الهاتف...');
     try {
-      const result = await exportFullBackupToNativeFile(allCurrentItems, auditSessions, null);
-      if (result.success) {
-        setNativeStatusMsg(`✓ تم تحفيظ الملف بنجاح داخل ذاكرة أندرويد المستندات:\n${result.fileName}`);
-        const files = await listNativeBackupFiles();
-        setNativeFileList(files);
-      } else {
-        setNativeStatusMsg(`❌ فشل التحفيظ: ${result.error || 'خطأ غير معروف'}`);
-      }
+      await exportFullOfflineBackup();
+      const files = await listNativeBackupFiles();
+      setNativeFileList(files);
+      setNativeStatusMsg(`✓ تم حفظ وتنزيل الملف بنجاح!\nالمسار الأول: مجلد التنزيلات (Downloads)\nالمسار الثاني: مجلد (Documents/InventoryApp/full_app_data.json)`);
     } catch (err: any) {
-      setNativeStatusMsg(`❌ حدث خطأ: ${err?.message || err}`);
+      setNativeStatusMsg(`❌ حدث خطأ أثناء التحفيظ: ${err?.message || err}`);
     }
   };
 
@@ -149,6 +252,157 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  // Browser Direct Local File Handlers
+  const handleCreateAndLinkFile = async () => {
+    setIsLinkedFileBusy(true);
+    setLinkedFileMsg(null);
+    try {
+      const res = await createAndLinkLocalFile(collectFullAppDataSnapshot);
+      if (res.cancelled) return;
+      if (res.success) {
+        setLinkedFileMsg({
+          type: 'success',
+          text: `✓ تم إنشاء وربط الملف "${res.fileName}" بنجاح! سيتم حفظ كافة البيانات تلقائياً داخل هذا الملف عند كل تعديل.`
+        });
+      } else {
+        setLinkedFileMsg({ type: 'error', text: res.error || 'تعذر ربط الملف.' });
+      }
+    } finally {
+      setIsLinkedFileBusy(false);
+    }
+  };
+
+  const handleOpenAndLinkExistingFile = async () => {
+    setIsLinkedFileBusy(true);
+    setLinkedFileMsg(null);
+    try {
+      const res = await openAndLinkLocalFile();
+      if (res.cancelled) return;
+      if (!res.success) {
+        setLinkedFileMsg({ type: 'error', text: res.error || 'تعذر فتح الملف.' });
+        return;
+      }
+
+      if (res.isEmptyFile) {
+        const snapshot = await collectFullAppDataSnapshot();
+        await writePayloadToLinkedFile(snapshot);
+        setLinkedFileMsg({
+          type: 'success',
+          text: `✓ تم ربط الملف "${res.fileName}" وحفظ بيانات التطبيق الحالية بداخله.`
+        });
+      } else if (res.data) {
+        const applied = await applyFullAppDataSnapshot(res.data);
+        setLinkedFileMsg({
+          type: 'success',
+          text: `✓ تم ربط الملف "${res.fileName}" وتحميل بياناته بنجاح (${applied.itemsCount} صنف، ${applied.sessionsCount} جلسة).`
+        });
+        if (onDataReload) {
+          onDataReload();
+        }
+      }
+    } catch (err: any) {
+      setLinkedFileMsg({ type: 'error', text: err?.message || 'حدث خطأ أثناء قراءة الملف.' });
+    } finally {
+      setIsLinkedFileBusy(false);
+    }
+  };
+
+  const handleGrantLinkedFilePermission = async () => {
+    setIsLinkedFileBusy(true);
+    setLinkedFileMsg(null);
+    try {
+      const res = await requestLinkedFilePermission(collectFullAppDataSnapshot);
+      if (res.granted) {
+        setLinkedFileMsg({
+          type: 'success',
+          text: '✓ تم تفعيل صلاحية الكتابة والحفظ التلقائي داخل الملف المربوط بنجاح!'
+        });
+      } else {
+        setLinkedFileMsg({ type: 'error', text: res.error || 'لم يتم منح صلاحية الكتابة.' });
+      }
+    } finally {
+      setIsLinkedFileBusy(false);
+    }
+  };
+
+  const handleSaveToLinkedFileNow = async () => {
+    setIsLinkedFileBusy(true);
+    setLinkedFileMsg(null);
+    try {
+      const snapshot = await collectFullAppDataSnapshot();
+      const ok = await writePayloadToLinkedFile(snapshot);
+      if (ok) {
+        setLinkedFileMsg({
+          type: 'success',
+          text: `✓ تم حفظ جميع البيانات (${snapshot.items.length} صنف، ${snapshot.sessions.length} جلسة) داخل الملف "${linkedFileStatus.fileName}" الآن.`
+        });
+      } else {
+        setLinkedFileMsg({
+          type: 'error',
+          text: linkedFileStatus.lastError || 'تعذر الحفظ؛ يرجى تفعيل إذن الكتابة للملف.'
+        });
+      }
+    } finally {
+      setIsLinkedFileBusy(false);
+    }
+  };
+
+  const handleRestoreFromLinkedFile = async () => {
+    setIsLinkedFileBusy(true);
+    setLinkedFileMsg(null);
+    try {
+      const res = await readPayloadFromLinkedFile();
+      if (!res.success || !res.data) {
+        setLinkedFileMsg({ type: 'error', text: res.error || 'تعذر قراءة البيانات من الملف المربوط.' });
+        return;
+      }
+      const applied = await applyFullAppDataSnapshot(res.data);
+      setLinkedFileMsg({
+        type: 'success',
+        text: `✓ تم تحديث التطبيق من الملف المربوط (${applied.itemsCount} صنف، ${applied.sessionsCount} جلسة).`
+      });
+      if (onDataReload) {
+        onDataReload();
+      }
+    } finally {
+      setIsLinkedFileBusy(false);
+    }
+  };
+
+  const handleUnlinkLocalFile = async () => {
+    await unlinkLocalFile();
+    setLinkedFileMsg({
+      type: 'info',
+      text: 'تم فك ربط الملف المحلي. تبقى بياناتك محفوظة بأمان داخل التطبيق.'
+    });
+  };
+
+  // Manual Settings Sync Handler (Header, Users, Categories, Units, Price History -> Local Storage / Device Documents + Enterprise Cloud)
+  const handleManualSettingsSync = async () => {
+    setIsManualSettingsSyncing(true);
+    setManualSettingsSyncMsg(null);
+    try {
+      const res = await syncExtraSettingsManuallyNow();
+      if (isEnterpriseMode) {
+        await pushSettingsToOrg();
+      }
+      setSettingsSyncState(getSettingsSyncState());
+      setManualSettingsSyncMsg({
+        type: isEnterpriseMode || res.success ? 'success' : 'error',
+        text: isEnterpriseMode
+          ? '✓ تمت مزامنة الترويسة والمجموعات ووحدات القياس مع جميع أجهزة الموظفين في المؤسسة بنجاح!'
+          : res.message
+      });
+    } catch (err: any) {
+      setManualSettingsSyncMsg({
+        type: 'error',
+        text: err?.message || 'تعذر مزامنة الإعدادات حالياً.'
+      });
+    } finally {
+      setIsManualSettingsSyncing(false);
+    }
+  };
+
   // Excel File Processing
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFile = e.target.files?.[0];
@@ -164,68 +418,85 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const processFile = async (selectedFile: File) => {
+  const processFile = async (selectedFile: File, targetMode: 'replace' | 'append' = importMode) => {
     setFile(selectedFile);
     setLoading(true);
     setError(null);
     setSuccessMessage(null);
+    setRejectedExcelRows([]);
 
     try {
-      const parsed = await parseExcelFile(selectedFile);
-      if (parsed.length === 0) {
+      const result = await parseExcelFileWithValidation(selectedFile, allCurrentItems, targetMode);
+      setRejectedExcelRows(result.rejectedRows);
+
+      if (result.totalRows === 0) {
         setError('الملف فارغ أو لا يحتوي على أعمدة صحيحة.');
         setPreviewItems([]);
+      } else if (result.validItems.length === 0) {
+        setError(`تم فحص ${result.totalRows} سجل ورفضها جميعاً لعدم استيفاء شروط الترقيم ومنع التكرار.`);
+        setPreviewItems([]);
       } else {
-        setPreviewItems(parsed);
+        setPreviewItems(result.validItems);
       }
     } catch (err: any) {
       setError(err.message || 'حدث خطأ أثناء معالجة ملف الإكسل');
       setPreviewItems([]);
+      setRejectedExcelRows([]);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleImportModeChange = (nextMode: 'replace' | 'append') => {
+    setImportMode(nextMode);
+    if (file) {
+      processFile(file, nextMode);
     }
   };
 
   const handleConfirmImport = () => {
     if (previewItems.length === 0) return;
     onImportItems(previewItems, importMode);
-    setSuccessMessage(`تم إستيراد ${previewItems.length} صنف بنجاح في قاعدة البيانات!`);
+    const skippedText = rejectedExcelRows.length > 0 ? ` (مع استبعاد ${rejectedExcelRows.length} سجل مخالف للقواعد)` : '';
+    setSuccessMessage(`تم إستيراد ${previewItems.length} صنف بنجاح في قاعدة البيانات${skippedText}!`);
     setPreviewItems([]);
+    setRejectedExcelRows([]);
     setFile(null);
   };
 
   // Header settings handlers
-  const handleSaveHeaderConfig = (e?: React.FormEvent) => {
+  const handleSaveHeaderConfig = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     saveReportHeaderSettings(headerConfig);
+    if (isEnterpriseMode) {
+      await pushSettingsToOrg({ headerSettings: headerConfig }).catch(() => {});
+    }
     setHeaderSavedToast(true);
     setTimeout(() => setHeaderSavedToast(false), 3000);
   };
 
-  const handleResetHeaderConfig = () => {
+  const handleResetHeaderConfig = async () => {
     if (confirm('هل تريد إعادة تعيين بيانات الترويسة والمخزن إلى الافتراضية؟')) {
       setHeaderConfig(DEFAULT_HEADER_SETTINGS);
       saveReportHeaderSettings(DEFAULT_HEADER_SETTINGS);
+      if (isEnterpriseMode) {
+        await pushSettingsToOrg({ headerSettings: DEFAULT_HEADER_SETTINGS }).catch(() => {});
+      }
       setHeaderSavedToast(true);
       setTimeout(() => setHeaderSavedToast(false), 3000);
     }
   };
 
-  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const imgFile = e.target.files?.[0];
     if (!imgFile) return;
 
-    if (imgFile.size > 2 * 1024 * 1024) {
-      alert('حجم الصورة كبير جداً. يرجى اختيار صورة أقل من 2 ميجابايت.');
-      return;
+    try {
+      const compressed = await compressLogoImageFile(imgFile);
+      setHeaderConfig((prev) => ({ ...prev, logoUrl: compressed }));
+    } catch (err: any) {
+      alert(err?.message || 'تعذر معالجة صورة الشعار.');
     }
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const base64 = event.target?.result as string;
-      setHeaderConfig((prev) => ({ ...prev, logoUrl: base64 }));
-    };
-    reader.readAsDataURL(imgFile);
   };
 
   const handleBranchChange = (index: number, value: string) => {
@@ -265,53 +536,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleShareApp = async () => {
-    const shareUrl = window.location.origin + window.location.pathname;
-    const shareData = {
-      title: 'تطبيق إدارة وجرد الأصناف - صيدلية راما',
-      text: 'تطبيق نظام إدارة وجرد الأصناف للجوال بدون نت مع المسح الضوئي للباركود والبحث بالذكاء الاصطناعي',
-      url: shareUrl
-    };
-
-    if (navigator.share) {
-      try {
-        await navigator.share(shareData);
-      } catch (err) {
-        // User cancelled share
-      }
-    } else {
-      try {
-        await navigator.clipboard.writeText(shareUrl);
-        alert('تم نسخ رابط مشاركة التطبيق بنجاح إلى الحافظة!\n\nالرابط: ' + shareUrl);
-      } catch (err) {
-        alert('رابط التطبيق لمشاركته:\n' + shareUrl);
-      }
-    }
-  };
-
   return (
     <div className="max-w-6xl mx-auto space-y-4 pb-12">
-      
-      {/* Share App Quick Banner */}
-      <div className="bg-gradient-to-r from-blue-900/40 via-slate-900 to-indigo-900/40 border border-blue-500/30 rounded-2xl p-3 sm:p-4 text-white flex flex-col sm:flex-row items-center justify-between gap-3 shadow-md no-print">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-blue-500/20 text-blue-400 flex items-center justify-center font-black shrink-0 border border-blue-500/30">
-            <Share2 className="w-5 h-5 text-blue-400" />
-          </div>
-          <div>
-            <h3 className="font-black text-xs sm:text-sm text-white">مشاركة التطبيق مع زملاء العمل والمستخدمين</h3>
-            <p className="text-[11px] text-slate-300">أرسل رابط التطبيق مباشرة ليتمكنوا من فتحه وتثبيته على جوالاتهم بضغطة زر واحدة</p>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={handleShareApp}
-          className="w-full sm:w-auto px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center gap-2 transition cursor-pointer shrink-0"
-        >
-          <Share2 className="w-4 h-4 text-white" />
-          <span>مشاركة رابط التطبيق الآن</span>
-        </button>
-      </div>
       <div className="bg-slate-900 text-white rounded-2xl p-4 sm:p-5 shadow-lg border border-slate-800 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 no-print">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-black text-lg border border-emerald-500/30 shrink-0">
@@ -332,6 +558,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         {/* Navigation Sub-Tabs */}
         <div className="flex items-center gap-1 bg-slate-800/90 p-1 rounded-xl border border-slate-700 w-full md:w-auto overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => setIsInstructionsOpen(true)}
+            className="w-8 h-8 flex items-center justify-center rounded-lg transition bg-indigo-950/80 hover:bg-indigo-900/80 text-indigo-300 border border-indigo-500/30 cursor-pointer active:scale-95 shrink-0"
+            title="تعليمات شاشة الضبط والتهيئة"
+            aria-label="تعليمات شاشة الضبط والتهيئة"
+          >
+            <HelpCircle className="w-4 h-4 text-indigo-300" />
+          </button>
+
           <button
             type="button"
             onClick={() => setActiveSubTab('import')}
@@ -430,6 +666,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span>تصدير البيانات الحالية ({currentItemsCount})</span>
               </button>
             </div>
+          </div>
+
+          {/* Dedicated Category Import Card */}
+          <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-sky-950 text-white p-5 rounded-2xl border border-sky-500/30 shadow-md flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-sky-500/20 text-sky-400 border border-sky-500/30 flex items-center justify-center font-bold shrink-0">
+                <FolderTree className="w-5 h-5 text-sky-400" />
+              </div>
+              <div>
+                <h3 className="font-bold text-sm sm:text-base text-white flex items-center gap-2">
+                  إستيراد جدول المجموعات والتصنيفات (Categories Excel Import)
+                  <span className="text-[10px] bg-sky-500/30 text-sky-200 border border-sky-400/30 px-2 py-0.5 rounded-full">جديد</span>
+                </h3>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  استيراد جدول المجموعات مع ربط كود/رقم المجموعة باسم المجموعة والمجموعة الرئيسية من إكسيل
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsCategoryModalOpen(true)}
+              className="flex items-center gap-2 px-5 py-2.5 bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-xs sm:text-sm rounded-xl shadow-md transition cursor-pointer shrink-0 active:scale-95"
+            >
+              <FolderTree className="w-4 h-4 text-slate-950" />
+              <span>إستيراد المجموعات الآن</span>
+            </button>
+          </div>
+
+          {/* Dedicated Units Import & Management Card */}
+          <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-emerald-950 text-white p-5 rounded-2xl border border-emerald-500/30 shadow-md flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center justify-center font-bold shrink-0">
+                <Scale className="w-5 h-5 text-emerald-400" />
+              </div>
+              <div>
+                <h3 className="font-bold text-sm sm:text-base text-white flex items-center gap-2">
+                  إستيراد وإدارة وحدات القياس (Units of Measurement)
+                  <span className="text-[10px] bg-emerald-500/30 text-emerald-200 border border-emerald-400/30 px-2 py-0.5 rounded-full">جديد</span>
+                </h3>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  استيراد وحدات القياس (حبة، علبة، كرتون، شريط، أمبول، باكت...) من إكسيل أو إضافتها يدوياً
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsUnitModalOpen(true)}
+              className="flex items-center gap-2 px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs sm:text-sm rounded-xl shadow-md transition cursor-pointer shrink-0 active:scale-95"
+            >
+              <Scale className="w-4 h-4 text-slate-950" />
+              <span>إدارة وحدات القياس</span>
+            </button>
           </div>
 
           {/* Success Notification */}
@@ -531,6 +821,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           )}
 
+          {/* Rejected Rows Validation Report */}
+          {rejectedExcelRows.length > 0 && !loading && (
+            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 sm:p-5 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-amber-200 pb-2.5">
+                <div className="flex items-center gap-2 text-amber-900">
+                  <AlertCircle className="w-5 h-5 text-amber-700 shrink-0" />
+                  <div>
+                    <h3 className="text-sm font-black">
+                      سجلات مستبعدة أثناء فحص الإكسل ({rejectedExcelRows.length} صف)
+                    </h3>
+                    <p className="text-[11px] text-amber-800">
+                      تم رفض السجلات التالية تلقائياً تطبيقاً لقواعد منع الأحرف في رقم الصنف ومنع تكرار رقم الصنف أو الباركود:
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="max-h-56 overflow-y-auto border border-amber-200 rounded-xl bg-white">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-amber-100/80 text-amber-950 font-bold sticky top-0 border-b border-amber-200">
+                    <tr>
+                      <th className="py-2 px-3 w-14 text-center">الصف</th>
+                      <th className="py-2 px-3">رقم الصنف</th>
+                      <th className="py-2 px-3">اسم الصنف</th>
+                      <th className="py-2 px-3">الباركود</th>
+                      <th className="py-2 px-3">سبب الاستبعاد</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-amber-100">
+                    {rejectedExcelRows.map((rej, idx) => (
+                      <tr key={idx} className="hover:bg-amber-50/50">
+                        <td className="py-2 px-3 text-center font-mono font-bold text-slate-600">{rej.rowNumber}</td>
+                        <td className="py-2 px-3 font-mono font-bold text-rose-700">{rej.code || '-'}</td>
+                        <td className="py-2 px-3 font-bold text-slate-800">{rej.name}</td>
+                        <td className="py-2 px-3 font-mono text-slate-600">{rej.barcode || '-'}</td>
+                        <td className="py-2 px-3 text-rose-800 font-semibold">{rej.reason}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           {/* Preview Table & Confirmation */}
           {previewItems.length > 0 && !loading && (
             <div className="bg-white rounded-2xl border border-slate-200/80 shadow-md overflow-hidden space-y-4 p-5">
@@ -539,7 +873,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div>
                   <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                     <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-                    معاينة الأصناف المستخرجة ({previewItems.length} صنف)
+                    معاينة الأصناف المستخرجة السليمة ({previewItems.length} صنف)
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
                     تأكد من صحة الأعمدة والبيانات قبل الاعتماد والحفظ
@@ -550,7 +884,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs font-bold">
                   <button
                     type="button"
-                    onClick={() => setImportMode('replace')}
+                    onClick={() => handleImportModeChange('replace')}
                     className={`px-3 py-1 rounded-lg transition ${
                       importMode === 'replace'
                         ? 'bg-slate-900 text-white shadow-xs'
@@ -561,7 +895,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setImportMode('append')}
+                    onClick={() => handleImportModeChange('append')}
                     className={`px-3 py-1 rounded-lg transition ${
                       importMode === 'append'
                         ? 'bg-slate-900 text-white shadow-xs'
@@ -609,6 +943,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   onClick={() => {
                     setPreviewItems([]);
+                    setRejectedExcelRows([]);
                     setFile(null);
                   }}
                   className="px-3 py-1.5 text-slate-600 hover:bg-slate-100 font-bold text-xs rounded-lg"
@@ -851,8 +1186,432 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* SUB TAB 3: Backup & System Management */}
       {activeSubTab === 'backup' && (
         <div className="space-y-4">
+
+          {/* Offline-First Database & Outbox Queue Monitor */}
+          <DatabaseFoundationPanel
+            itemsCount={currentItemsCount}
+            sessionsCount={auditSessions.length}
+            onOpenEnterpriseConnect={onOpenEnterpriseConnect}
+            onDataReload={onDataReload}
+          />
+
+          {/* Configurable API Endpoint & Branch Sync Card (Primary Server Mode) */}
+          <div className="bg-slate-900 text-white p-5 rounded-2xl border border-emerald-500/40 shadow-lg space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center border border-emerald-500/30 shrink-0">
+                  <Server className="w-5 h-5 text-emerald-400" />
+                </div>
+                <div>
+                  <h3 className="font-black text-sm sm:text-base text-emerald-300">
+                    إعدادات الخادم الرئيسي والمزامنة المحلية أولاً (API &amp; Branch Sync)
+                  </h3>
+                  <p className="text-xs text-slate-300 mt-0.5">
+                    يُحفظ كل عملك محلياً في قاعدة {storageStats.driver === 'sqlite' ? 'SQLite داخل الأندرويد' : 'IndexedDB المحلية'} أولاً ثم يُرسل على دفعات عبر طابور outbox_queue عند توفر الاتصال.
+                  </p>
+                </div>
+              </div>
+              <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-emerald-300 self-start sm:self-center shrink-0">
+                {cfgProvider === 'api'
+                  ? 'خادم API مستقل'
+                  : cfgProvider === 'firebase'
+                  ? 'Firebase (اختياري)'
+                  : 'محلي أوفلاين فقط'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">مصدر المزامنة</label>
+                <select
+                  value={cfgProvider}
+                  onChange={(e) => setCfgProvider(e.target.value as SyncProviderMode)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white font-bold focus:outline-none focus:border-emerald-500"
+                >
+                  <option value="none">محلي فقط (بدون خادم)</option>
+                  <option value="api">خادم API رئيسي مستقل (موصى به)</option>
+                  <option value="firebase">Firebase السحابي (خيار إضافي فقط)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">معرّف الفرع (branch_id)</label>
+                <input
+                  type="text"
+                  value={cfgBranchId}
+                  onChange={(e) => setCfgBranchId(e.target.value)}
+                  placeholder="branch_main"
+                  dir="ltr"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white font-mono font-bold text-left focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">حجم الدفعة (batchSize)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={cfgBatchSize}
+                  onChange={(e) => setCfgBatchSize(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white font-mono font-bold focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="flex items-end pb-1">
+                <label className="flex items-center gap-2 text-xs font-bold text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={cfgAutoSync}
+                    onChange={(e) => setCfgAutoSync(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-500 rounded"
+                  />
+                  <span>مزامنة تلقائية عند عودة الشبكة</span>
+                </label>
+              </div>
+            </div>
+
+            {cfgProvider === 'api' && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs pt-1">
+                <div className="md:col-span-2">
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                    عنوان الخادم الرئيسي (API Base URL)
+                  </label>
+                  <input
+                    type="url"
+                    value={cfgApiUrl}
+                    onChange={(e) => setCfgApiUrl(e.target.value)}
+                    placeholder="https://server.yourcompany.com"
+                    dir="ltr"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-emerald-200 font-mono text-left focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                    رمز مصادقة اختياري (Bearer Token)
+                  </label>
+                  <input
+                    type="password"
+                    value={cfgToken}
+                    onChange={(e) => setCfgToken(e.target.value)}
+                    placeholder="اختياري حسب الخادم"
+                    dir="ltr"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-white font-mono text-left focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+            )}
+
+            {cfgFeedback && (
+              <div
+                className={`p-3 rounded-xl text-xs font-bold border ${
+                  cfgFeedback.type === 'success'
+                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                    : cfgFeedback.type === 'warning'
+                    ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                    : 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                }`}
+              >
+                {cfgFeedback.text}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const check = validateApiBaseUrl(cfgApiUrl);
+                  if (cfgProvider === 'api' && !check.valid) {
+                    setCfgFeedback({ type: 'error', text: check.error || 'عنوان الخادم غير صالح.' });
+                    return;
+                  }
+                  if (cfgProvider === 'api' && !check.normalized) {
+                    setCfgFeedback({ type: 'error', text: 'يرجى إدخال عنوان الخادم (API Base URL) عند تفعيل وضع API.' });
+                    return;
+                  }
+                  updateSyncConfig({
+                    syncProvider: cfgProvider,
+                    apiBaseUrl: check.normalized,
+                    branchId: cfgBranchId,
+                    batchSize: Number(cfgBatchSize) || 25,
+                    autoSyncEnabled: cfgAutoSync,
+                    apiAuthToken: cfgToken
+                  });
+                  setCfgFeedback({
+                    type: cfgProvider === 'api' && check.warning ? 'warning' : 'success',
+                    text:
+                      cfgProvider === 'api' && check.warning
+                        ? `تم حفظ الإعدادات. ${check.warning}`
+                        : '✓ تم حفظ إعدادات الخادم والفرع والمزامنة بنجاح.'
+                  });
+                }}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs transition cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>حفظ إعدادات المزامنة</span>
+              </button>
+
+              {cfgProvider === 'api' && (
+                <button
+                  type="button"
+                  disabled={isTestingApi}
+                  onClick={async () => {
+                    setIsTestingApi(true);
+                    setCfgFeedback(null);
+                    try {
+                      const res = await testApiEndpointConnection(cfgApiUrl, cfgToken);
+                      setCfgFeedback({ type: res.ok ? 'success' : 'error', text: res.message });
+                    } finally {
+                      setIsTestingApi(false);
+                    }
+                  }}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs border border-slate-700 transition cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isTestingApi ? 'animate-spin' : ''}`} />
+                  <span>{isTestingApi ? 'جاري الفحص...' : 'اختبار الاتصال (/api/health)'}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={isFlushingOutbox}
+                onClick={async () => {
+                  const res = await triggerOutboxSync(true);
+                  setCfgFeedback({
+                    type: res.failed > 0 || res.conflicts > 0 ? 'warning' : 'success',
+                    text: res.message
+                  });
+                }}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold text-xs border border-emerald-500/30 transition cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isFlushingOutbox ? 'animate-spin' : ''}`} />
+                <span>إرسال الطابور الآن</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Optional Cloud Enterprise Add-on Card (Firebase Isolated) */}
+          <div className="bg-gradient-to-br from-slate-900 via-sky-950/70 to-slate-900 text-white p-5 rounded-2xl border border-sky-500/30 shadow-md space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-sky-800/50 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-sky-500/20 text-sky-400 flex items-center justify-center border border-sky-500/30 shrink-0">
+                  <Cloud className="w-5 h-5 text-sky-400" />
+                </div>
+                <div>
+                  <h3 className="font-black text-sm sm:text-base text-sky-300">
+                    خيار المزامنة السحابية الإضافي (Firebase - اختياري)
+                  </h3>
+                  <p className="text-xs text-slate-300 mt-0.5">
+                    معزول تماماً كخيار إضافي فقط وليس مصدر الحقيقة الوحيد. لا يعمل إلا إذا اخترت «Firebase السحابي» من إعدادات المزامنة أعلاه.
+                  </p>
+                </div>
+              </div>
+
+              <span
+                className={`text-xs px-3 py-1 rounded-full font-bold shrink-0 self-start sm:self-center border ${
+                  syncConfig.syncProvider === 'firebase' && isEnterpriseMode
+                    ? syncStatus === 'offline'
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                      : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                }`}
+              >
+                {syncConfig.syncProvider === 'firebase' && isEnterpriseMode
+                  ? syncStatus === 'offline'
+                    ? 'نشط أوفلاين (سيُرسل تلقائياً)'
+                    : '✓ Firebase الإضافي نشط'
+                  : 'معطّل / اختياري'}
+              </span>
+            </div>
+
+            {isEnterpriseMode && activeOrg ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div className="bg-slate-800/80 border border-slate-700 rounded-xl p-3">
+                    <span className="text-slate-400 block text-[11px] font-bold">اسم المؤسسة:</span>
+                    <span className="text-white font-black text-sm mt-0.5 block">{activeOrg.name}</span>
+                  </div>
+                  <div className="bg-slate-800/80 border border-slate-700 rounded-xl p-3">
+                    <span className="text-slate-400 block text-[11px] font-bold">الموظفون المتصلون:</span>
+                    <span className="text-emerald-300 font-black text-sm font-mono mt-0.5 flex items-center gap-1.5">
+                      <Users className="w-4 h-4" />
+                      <span>{orgMembers.length} موظف</span>
+                    </span>
+                  </div>
+                  <div className="bg-slate-800/80 border border-slate-700 rounded-xl p-3 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-slate-400 block text-[11px] font-bold">كود المؤسسة (Org ID):</span>
+                      <code className="font-mono text-[11px] text-sky-300 truncate block">{activeOrg.id}</code>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(activeOrg.id);
+                          setCopiedOrgId(true);
+                          setTimeout(() => setCopiedOrgId(false), 2000);
+                        } catch {}
+                      }}
+                      className="p-2 bg-slate-900 hover:bg-slate-700 rounded-lg border border-slate-700 cursor-pointer shrink-0"
+                      title="نسخ كود المؤسسة"
+                    >
+                      {copiedOrgId ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4 text-sky-300" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isManualSettingsSyncing}
+                    onClick={handleManualSettingsSync}
+                    className="flex items-center gap-2 px-4 py-2.5 bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-xs rounded-xl transition cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${isManualSettingsSyncing ? 'animate-spin' : ''}`} />
+                    <span>مزامنة إعدادات المؤسسة للفريق الآن</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveSubTab('users')}
+                    className="flex items-center gap-2 px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs rounded-xl border border-slate-700 transition cursor-pointer"
+                  >
+                    <Users className="w-4 h-4 text-emerald-400" />
+                    <span>إدارة ودعوة الموظفين</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-800/70 border border-slate-700 rounded-xl p-3.5 text-xs">
+                <p className="text-slate-300 leading-relaxed">
+                  لتوصيل أكثر من موظف وجهاز مع مزامنة تلقائية فورية للأصناف والجرد والإعدادات، اربط التطبيق بحساب Google الخاص بالمؤسسة.
+                </p>
+                {onOpenEnterpriseConnect && (
+                  <button
+                    type="button"
+                    onClick={onOpenEnterpriseConnect}
+                    className="px-4 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-xl transition cursor-pointer shrink-0"
+                  >
+                    تفعيل المزامنة المؤسسية
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Native Android Store App Card (APK & Google Play AAB) */}
+          <div className="bg-gradient-to-br from-slate-900 via-emerald-950/90 to-slate-900 text-white p-5 rounded-2xl border border-emerald-500/40 shadow-lg space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-emerald-800/50 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center border border-emerald-500/30 shrink-0">
+                  <Smartphone className="w-5 h-5 text-emerald-400" />
+                </div>
+                <div>
+                  <h3 className="font-black text-sm sm:text-base text-emerald-300">
+                    تطبيق أندرويد مستقل للمتجر (APK &amp; Google Play AAB)
+                  </h3>
+                  <p className="text-xs text-slate-300 mt-0.5">
+                    مخصص للتثبيت على هواتف الموظفين من المتجر أو كملف APK مع مزامنة سحابية وحفظ محلي مستمر.
+                  </p>
+                </div>
+              </div>
+
+              <span className={`text-xs px-3 py-1 rounded-full font-bold shrink-0 self-start sm:self-center border ${
+                isNativePlatform()
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                  : 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+              }`}>
+                {isNativePlatform() ? '✓ يعمل كتطبيق أندرويد أصلي' : 'مهيأ لحزم المتجر APK / AAB'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-3.5 space-y-1.5">
+                <span className="font-black text-emerald-300 block">هوية حزمة المتجر</span>
+                <p dir="ltr" className="font-mono text-[11px] text-emerald-200 bg-slate-950/70 px-2 py-1 rounded border border-slate-700">
+                  com.ramapharmacy.inventory
+                </p>
+                <p className="text-[11px] text-slate-300">
+                  دعم كامل لتنسيق <span className="font-mono text-white">.aab</span> لمتجر Google Play و <span className="font-mono text-white">.apk</span> للتوزيع المباشر على الموظفين.
+                </p>
+              </div>
+
+              <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-3.5 space-y-1.5">
+                <span className="font-black text-sky-300 block">مزامنة سحابية + حفظ أوفلاين</span>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  يتزامن تلقائياً مع فريق العمل عبر الإنترنت ويحفظ البيانات محلياً في الجهاز ومجلد <code className="font-mono text-sky-300">Documents/InventoryApp</code> عند الانقطاع.
+                </p>
+              </div>
+
+              <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-3.5 space-y-1.5">
+                <span className="font-black text-amber-300 block">تكامل العتاد الأصلي</span>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  ماسح باركود أصلي بالكاميرا (ML Kit) + مشاركة تقارير PDF وملفات Excel والنسخ الاحتياطي مباشرة عبر نظام مشاركة أندرويد.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Sync Policy Card: Auto-Save Operations vs Manual Settings Sync */}
+          <div className="bg-slate-900 text-white p-5 rounded-2xl border border-amber-500/30 shadow-md space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-500/20 text-amber-400 flex items-center justify-center border border-amber-500/30 shrink-0">
+                  <Save className="w-5 h-5 text-amber-400" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-amber-300">
+                    مزامنة الإعدادات والحسابات والتصنيفات للملف (نسخ يدوي)
+                  </h3>
+                  <p className="text-xs text-slate-300 mt-0.5">
+                    تُحفظ الأصناف وجلسات الجرد تلقائياً، بينما تُنسخ الإعدادات (الترويسة، المستخدمين، المجموعات، الوحدات، وسجل الأسعار) إلى الملف يدوياً عند الطلب.
+                  </p>
+                </div>
+              </div>
+
+              <span
+                className={`text-xs px-3 py-1 rounded-full font-bold shrink-0 self-start sm:self-center border ${
+                  settingsSyncState.hasUnsyncedChanges
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                }`}
+              >
+                {settingsSyncState.hasUnsyncedChanges ? 'توجد تعديلات إعدادات غير منسوخة' : '✓ الإعدادات متزامنة'}
+              </span>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-[11px] text-slate-400">
+                {settingsSyncState.lastSyncedAt ? (
+                  <span>آخر نسخ يدوي للإعدادات: <strong className="text-slate-200 font-mono">{new Date(settingsSyncState.lastSyncedAt).toLocaleString('ar-SA')}</strong></span>
+                ) : (
+                  <span>لم يتم إجراء نسخ يدوي للإعدادات إلى الملف بعد.</span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={isManualSettingsSyncing}
+                onClick={handleManualSettingsSync}
+                className="flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs rounded-xl shadow-md transition cursor-pointer shrink-0 disabled:opacity-60 active:scale-95"
+              >
+                <RefreshCw className={`w-4 h-4 ${isManualSettingsSyncing ? 'animate-spin' : ''}`} />
+                <span>{isManualSettingsSyncing ? 'جاري النسخ للملف...' : 'نسخ ومزامنة الإعدادات للملف يدوياً الآن'}</span>
+              </button>
+            </div>
+
+            {manualSettingsSyncMsg && (
+              <div
+                className={`p-3 rounded-xl text-xs font-semibold border ${
+                  manualSettingsSyncMsg.type === 'success'
+                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                    : 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                }`}
+              >
+                {manualSettingsSyncMsg.text}
+              </div>
+            )}
+          </div>
           
-          {/* Offline Storage Status Box */}
           {/* Manual App Sync & Refresh Card */}
           <div className="bg-gradient-to-r from-emerald-950 via-slate-900 to-emerald-950 text-white p-5 rounded-2xl border border-emerald-500/40 shadow-lg space-y-3">
             <div className="flex items-center justify-between border-b border-emerald-800/60 pb-3">
@@ -894,59 +1653,151 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
-          {/* Termux & Node.js Direct Disk File Storage Status Card */}
-          <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-sky-950 text-white p-5 rounded-2xl border border-sky-500/30 shadow-lg space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          {/* Local File Linking Card (Shown only in non-native desktop mode when supported) */}
+          {!isNativePlatform() && linkedFileStatus.isSupported && (
+          <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950 text-white p-5 rounded-2xl border border-indigo-500/40 shadow-lg space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-sky-500/20 text-sky-400 flex items-center justify-center font-black border border-sky-500/30">
-                  <HardDrive className="w-5 h-5 text-sky-400" />
+                <div className="w-9 h-9 rounded-xl bg-indigo-500/20 text-indigo-300 flex items-center justify-center font-black border border-indigo-500/30 shrink-0">
+                  <Link2 className="w-5 h-5 text-indigo-300" />
                 </div>
                 <div>
-                  <h3 className="font-bold text-sm text-sky-300 flex items-center gap-2">
-                    تخزين البيانات في مجلد وملفات على القرص (Disk File Storage)
-                    <span className="text-[10px] font-mono font-bold bg-sky-500/30 text-sky-200 border border-sky-400/40 px-2 py-0.5 rounded">
-                      Termux / Node Server
-                    </span>
+                  <h3 className="font-bold text-sm text-indigo-200 flex flex-wrap items-center gap-2">
+                    ربط التطبيق بملف محلي مباشر على الجهاز (حفظ تلقائي داخل الملف)
                   </h3>
                   <p className="text-xs text-slate-300">
-                    تخزين الأصناف وجلسات الجرد كملفات JSON في مجلد محلي على القرص الصلب أو الهاتف (<code className="font-mono text-sky-400">/data_store/</code>)
+                    اختر ملف <code className="font-mono text-indigo-300">.json</code> على جهازك ليتم حفظ الأصناف وجلسات الجرد بداخله تلقائياً، مع نسخ الإعدادات يدوياً عند الطلب.
                   </p>
                 </div>
               </div>
 
-              <span className="text-xs bg-sky-500/20 text-sky-300 border border-sky-500/30 px-2.5 py-1 rounded-full font-mono font-bold">
-                {diskStorageInfo ? '✓ مفعّل في السيرفر' : 'جاهز للعمل مع Termux'}
+              <span
+                className={`text-xs px-3 py-1 rounded-full font-bold shrink-0 self-start sm:self-center border ${
+                  linkedFileStatus.isLinked
+                    ? linkedFileStatus.needsPermission
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                      : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                }`}
+              >
+                {linkedFileStatus.isLinked
+                  ? linkedFileStatus.needsPermission
+                    ? `⚠ مربوط (${linkedFileStatus.fileName}) - بانتظار الإذن`
+                    : `✓ مربوط: ${linkedFileStatus.fileName}`
+                  : 'غير مربوط بملف'}
               </span>
             </div>
 
-            <p className="text-xs text-slate-300 leading-relaxed">
-              عند تشغيل التطبيق عبر <strong>Termux</strong> أو سيرفر Node.js محلي، يتم حفظ كافة بيانات الأصناف والجلسات والمسودات تلقائياً وبشكل فوري في ملفات حقيقية داخل مجلد التطبيق المخصص <code className="bg-slate-800 text-sky-300 px-1.5 py-0.5 rounded font-mono text-[11px]">./data_store/</code>.
-            </p>
+            {linkedFileStatus.isLinked && (
+              <div className="bg-slate-800/80 border border-indigo-500/30 rounded-xl p-3.5 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="text-slate-400 font-bold">الملف المربوط حالياً: </span>
+                    <span className="font-mono font-bold text-indigo-300">{linkedFileStatus.fileName}</span>
+                    {linkedFileStatus.lastSyncedAt && (
+                      <span className="block sm:inline sm:mr-3 text-[11px] text-emerald-400 mt-0.5">
+                        آخر حفظ تلقائي: {new Date(linkedFileStatus.lastSyncedAt).toLocaleString('ar-SA')}
+                      </span>
+                    )}
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer select-none text-slate-200 font-bold">
+                    <input
+                      type="checkbox"
+                      checked={linkedFileStatus.autoSync}
+                      onChange={(e) => setLinkedFileAutoSync(e.target.checked)}
+                      className="w-4 h-4 accent-indigo-500 rounded cursor-pointer"
+                    />
+                    <span>حفظ تلقائي فوري داخل الملف</span>
+                  </label>
+                </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1 text-xs">
-              <div className="bg-slate-800/90 p-2.5 rounded-xl border border-slate-700/80">
-                <span className="text-[10px] text-slate-400 block font-bold">ملف الأصناف:</span>
-                <span className="font-mono text-sky-300 font-bold block truncate">data_store/items.json</span>
-                <span className="text-[10px] text-emerald-400 block font-medium mt-0.5">
-                  {diskStorageInfo?.files?.items?.exists ? `✓ يحتوي ${diskStorageInfo.files.items.count} صنف` : 'سيتم إنشاؤه تلقائياً'}
-                </span>
+                {linkedFileStatus.needsPermission && (
+                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 bg-amber-500/15 border border-amber-400/30 p-3 rounded-xl">
+                    <span className="text-xs text-amber-200">
+                      يتطلب تأكيد صلاحية الكتابة داخل الملف المربوط بنقرة واحدة.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isLinkedFileBusy}
+                      onClick={handleGrantLinkedFilePermission}
+                      className="px-4 py-2 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs rounded-lg transition cursor-pointer shrink-0"
+                    >
+                      تفعيل إذن الحفظ التلقائي الآن
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={isLinkedFileBusy}
+                    onClick={handleSaveToLinkedFileNow}
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs rounded-xl transition cursor-pointer disabled:opacity-60"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{linkedFileStatus.isSyncing ? 'جاري الحفظ...' : 'حفظ داخل الملف الآن'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isLinkedFileBusy}
+                    onClick={handleRestoreFromLinkedFile}
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs rounded-xl transition cursor-pointer disabled:opacity-60"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>قراءة واستعادة من الملف</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isLinkedFileBusy}
+                    onClick={handleUnlinkLocalFile}
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 font-bold text-xs rounded-xl transition cursor-pointer disabled:opacity-60"
+                  >
+                    <Unlink className="w-3.5 h-3.5" />
+                    <span>فك الربط</span>
+                  </button>
+                </div>
               </div>
-              <div className="bg-slate-800/90 p-2.5 rounded-xl border border-slate-700/80">
-                <span className="text-[10px] text-slate-400 block font-bold">ملف الجلسات:</span>
-                <span className="font-mono text-sky-300 font-bold block truncate">data_store/sessions.json</span>
-                <span className="text-[10px] text-emerald-400 block font-medium mt-0.5">
-                  {diskStorageInfo?.files?.sessions?.exists ? `✓ يحتوي ${diskStorageInfo.files.sessions.count} جلسة` : 'سيتم إنشاؤه تلقائياً'}
-                </span>
-              </div>
-              <div className="bg-slate-800/90 p-2.5 rounded-xl border border-slate-700/80">
-                <span className="text-[10px] text-slate-400 block font-bold">ملف المسودة الجارية:</span>
-                <span className="font-mono text-sky-300 font-bold block truncate">data_store/draft.json</span>
-                <span className="text-[10px] text-emerald-400 block font-medium mt-0.5">
-                  {diskStorageInfo?.files?.draft?.exists ? '✓ مسودة محفوظة' : 'سيتم إنشاؤه تلقائياً'}
-                </span>
-              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                disabled={isLinkedFileBusy}
+                onClick={handleCreateAndLinkFile}
+                className="flex items-center justify-center gap-2 px-4 py-3 bg-indigo-500 hover:bg-indigo-400 text-white font-black text-xs rounded-xl shadow-md transition cursor-pointer disabled:opacity-50"
+              >
+                <FilePlus2 className="w-4 h-4" />
+                <span>إنشاء وربط ملف محلي جديد (.json)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isLinkedFileBusy}
+                onClick={handleOpenAndLinkExistingFile}
+                className="flex items-center justify-center gap-2 px-4 py-3 bg-slate-800 hover:bg-slate-700 text-indigo-200 border border-indigo-400/30 font-bold text-xs rounded-xl shadow-md transition cursor-pointer disabled:opacity-50"
+              >
+                <FolderOpen className="w-4 h-4 text-indigo-300" />
+                <span>اختيار وربط ملف موجود وقراءته (.json)</span>
+              </button>
             </div>
+
+            {linkedFileMsg && (
+              <div
+                className={`p-3 rounded-xl text-xs font-semibold border ${
+                  linkedFileMsg.type === 'success'
+                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                    : linkedFileMsg.type === 'error'
+                    ? 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                    : 'bg-slate-800 border-slate-700 text-slate-200'
+                }`}
+              >
+                {linkedFileMsg.text}
+              </div>
+            )}
           </div>
+          )}
 
           <div className="bg-slate-900 text-white p-5 rounded-2xl shadow-md border border-slate-800 space-y-3">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
@@ -960,8 +1811,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <p className="text-xs text-slate-300 leading-relaxed">
-              تتم حفظ كافة أصناف الصيدلية وجلسات الجرد المخزني بأمان تام داخل ذاكرة متصفحك أو هاتفك عبر متصفحات (IndexedDB & LocalStorage).
-              يمكنك تصدير نسخة احتياطية واستعادتها في أي وقت بنقرة واحدة.
+              تُحفظ كافة أصناف الصيدلية وجلسات الجرد المخزني بأمان تام محلياً أولاً عبر قاعدة <strong>SQLite</strong> فعلية داخل تطبيق الأندرويد (APK) وعبر بديل آمن (<strong>IndexedDB</strong>) في معاينة المتصفح.
             </p>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-1">
@@ -974,8 +1824,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span className="text-base font-black text-emerald-400 font-mono">{auditSessions.length} جلسات</span>
               </div>
               <div className="bg-slate-800/80 p-3 rounded-xl border border-slate-700/80 col-span-2 sm:col-span-1">
-                <span className="text-[10px] text-slate-400 block font-bold">نوع التخزين:</span>
-                <span className="text-xs font-bold text-white">IndexedDB (محلي أوفلاين)</span>
+                <span className="text-[10px] text-slate-400 block font-bold">نوع التخزين النشط:</span>
+                <span className="text-xs font-bold text-white">{storageStats.dbName}</span>
               </div>
             </div>
           </div>
@@ -1060,7 +1910,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <ShieldCheck className="w-5 h-5 text-emerald-600" />
               <div>
                 <h3 className="font-bold text-sm text-slate-900">النسخ الاحتياطي واستعادة البيانات بالكامل (JSON Backup)</h3>
-                <p className="text-xs text-slate-500">حفظ نسخة احتياطية شاملة لكافة البيانات ونقلها بين الأجهزة</p>
+                <p className="text-xs text-slate-500">تصدير ومشاركة نسخة احتياطية شاملة لكافة البيانات عبر تطبيقات الجهاز أو استعادتها</p>
               </div>
             </div>
 
@@ -1071,7 +1921,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 className="flex items-center justify-center gap-2 px-4 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-md transition cursor-pointer"
               >
                 <Download className="w-4 h-4" />
-                <span>تصدير نسخة احتياطية شاملة (.json)</span>
+                <span>تصدير ومشاركة نسخة احتياطية (.json)</span>
               </button>
 
               <button
@@ -1093,29 +1943,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
-          {/* Standalone HTML Single File Export Card */}
-          <div className="bg-gradient-to-r from-teal-900 to-slate-900 text-white p-5 rounded-2xl shadow-md border border-teal-800/50 flex flex-col sm:flex-row items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-xl bg-teal-500/20 text-teal-300 border border-teal-500/30 flex items-center justify-center font-black text-xl shrink-0">
-                📱
-              </div>
-              <div>
-                <h3 className="font-bold text-sm text-teal-300">تحميل تطبيق HTML المستقل المدمج بملف واحد</h3>
-                <p className="text-xs text-slate-300 mt-0.5">
-                  حفظ ملف HTML كامل يضم بياناتك والتطبيق لفتحه في أي جوال أو جهاز بدون إنترنت
-                </p>
-              </div>
-            </div>
-
-            <button
-              onClick={() => downloadStandaloneHTMLApp(allCurrentItems, auditSessions)}
-              className="w-full sm:w-auto px-5 py-2.5 bg-teal-400 hover:bg-teal-300 text-slate-950 font-bold text-xs rounded-xl transition shrink-0 shadow-lg flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Code className="w-4 h-4" />
-              <span>تحميل ملف HTML للجوال</span>
-            </button>
-          </div>
-
           {/* Data Reset Box */}
           <div className="bg-slate-100 p-4 sm:p-5 rounded-2xl border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600">
             <div>
@@ -1135,10 +1962,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
-      {/* SUB TAB 4: Users & Permissions Management */}
+      {/* SUB TAB 4: Users & Permissions Management (lazy-loaded) */}
       {activeSubTab === 'users' && (
-        <UsersManagementView currentUsername={currentUsername} />
+        <React.Suspense
+          fallback={
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs font-bold text-slate-500">
+              جاري تحميل إدارة المستخدمين والصلاحيات...
+            </div>
+          }
+        >
+          <UsersManagementView
+            currentUsername={currentUsername}
+            onOpenEnterpriseConnect={onOpenEnterpriseConnect}
+          />
+        </React.Suspense>
       )}
+
+      {/* Category Import & Management Modal */}
+      <CategoryImportModal
+        isOpen={isCategoryModalOpen}
+        onClose={() => setIsCategoryModalOpen(false)}
+        onCategoriesUpdated={() => {
+          if (isEnterpriseMode) {
+            pushSettingsToOrg().catch(() => {});
+          }
+        }}
+      />
+
+      {/* Unit Import & Management Modal */}
+      <UnitImportModal
+        isOpen={isUnitModalOpen}
+        onClose={() => setIsUnitModalOpen(false)}
+        onUnitsUpdated={() => {
+          if (isEnterpriseMode) {
+            pushSettingsToOrg().catch(() => {});
+          }
+        }}
+      />
+
+      {/* Screen Instructions Modal */}
+      <ScreenInstructionsModal
+        isOpen={isInstructionsOpen}
+        onClose={() => setIsInstructionsOpen(false)}
+        screenKey="import"
+      />
 
     </div>
   );

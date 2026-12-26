@@ -27,12 +27,15 @@ import {
   ShieldCheck,
   FileText,
   Loader2,
-  Sparkles
+  Sparkles,
+  HelpCircle
 } from 'lucide-react';
 import { exportItemsToExcel } from '../utils/excelUtils';
 import { exportElementToPDF, smartPrintOrExportPDF } from '../utils/pdfUtils';
 import { CameraBarcodeScanner } from './CameraBarcodeScanner';
 import { ReportHeader, ReportFooter, TableReportFooter, ReportHeaderSettingsModal } from './ReportHeader';
+import { ScreenInstructionsModal } from './ScreenInstructionsModal';
+import { validateItemBeforeSave, normalizeDigits } from '../utils/itemValidationUtils';
 import {
   getItemUnits,
   getItemUnitDetails,
@@ -101,6 +104,7 @@ export const ItemCatalog: React.FC<ItemCatalogProps> = ({
   const [selectedItemForPrice, setSelectedItemForPrice] = useState<Item | null>(null);
   const [isPriceModalOpen, setIsPriceModalOpen] = useState(false);
   const [isBatchPriceOpen, setIsBatchPriceOpen] = useState(false);
+  const [isInstructionsOpen, setIsInstructionsOpen] = useState(false);
 
   // Quick Inline Edit State
   const [inlineEditingId, setInlineEditingId] = useState<string | null>(null);
@@ -327,23 +331,8 @@ export const ItemCatalog: React.FC<ItemCatalogProps> = ({
 
   const handleItemFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedCode = formCode.trim();
+    const trimmedCode = normalizeDigits(formCode.trim());
     const trimmedName = formName.trim();
-
-    if (!trimmedCode || !trimmedName) return;
-
-    // Check code conflict: Only flag if code is used by a DIFFERENT item (different name) when adding new item
-    const codeConflict = items.find(
-      (i) =>
-        i.code.trim().toLowerCase() === trimmedCode.toLowerCase() &&
-        i.id !== editingItem?.id &&
-        i.name.trim().toLowerCase() !== trimmedName.toLowerCase()
-    );
-
-    if (codeConflict && !editingItem) {
-      setFormCodeError(`رقم الصنف (${trimmedCode}) مسجل بالفعل لصنف آخر بعنوان "${codeConflict.name}". يرجى اختيار رقم كود آخر غير مكرر لصنف مختلف.`);
-      return;
-    }
 
     // Process foreign names list
     const allForeignNames = Array.from(
@@ -365,6 +354,24 @@ export const ItemCatalog: React.FC<ItemCatalogProps> = ({
         barcode: ud.barcode?.trim() || '',
         pack: ud.pack || '1'
       }));
+
+    // Comprehensive validation (Requirement 1: منع تكرار الرقم والباركود، Requirement 2: منع استخدام الحروف في رقم الصنف)
+    const validation = validateItemBeforeSave(
+      {
+        id: editingItem ? editingItem.id : undefined,
+        code: trimmedCode,
+        name: trimmedName,
+        barcode: formBarcode,
+        barcodes: allBarcodes,
+        unitDetails: validUnitDetails
+      },
+      items
+    );
+
+    if (!validation.valid) {
+      setFormCodeError(validation.error || 'خطأ في بيانات الصنف');
+      return;
+    }
 
     const primaryUnitDetail = validUnitDetails[0] || {
       unit: 'حبة',
@@ -557,11 +564,13 @@ export const ItemCatalog: React.FC<ItemCatalogProps> = ({
             </button>
 
             <button
-              onClick={openAddModal}
-              className="flex items-center gap-1 px-2.5 py-1 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-bold rounded-lg text-xs shadow-xs transition cursor-pointer"
+              type="button"
+              onClick={() => setIsInstructionsOpen(true)}
+              className="w-7 h-7 flex items-center justify-center bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-lg border border-indigo-200 transition cursor-pointer active:scale-95 shrink-0"
+              title="تعليمات شاشة الكتالوج"
+              aria-label="تعليمات شاشة الكتالوج"
             >
-              <Plus className="w-3.5 h-3.5" />
-              <span>إضافة صنف</span>
+              <HelpCircle className="w-4 h-4" />
             </button>
 
           </div>
@@ -1111,7 +1120,8 @@ export const ItemCatalog: React.FC<ItemCatalogProps> = ({
                   e.preventDefault();
                 }
               }}
-              className="p-6 space-y-6 max-h-[80vh] overflow-y-auto"
+              className="p-6 space-y-6 max-h-[80vh] overflow-y-auto overscroll-contain touch-pan-y"
+              style={{ WebkitOverflowScrolling: 'touch' }}
             >
               
               {/* Code Error Warning */}
@@ -1140,17 +1150,19 @@ export const ItemCatalog: React.FC<ItemCatalogProps> = ({
                     </label>
                     <input
                       type="text"
+                      inputMode="numeric"
                       required
                       value={formCode}
                       onChange={(e) => {
-                        setFormCode(e.target.value);
+                        const cleanDigits = e.target.value.replace(/[^0-9٠-٩]/g, '');
+                        setFormCode(normalizeDigits(cleanDigits));
                         setFormCodeError(null);
                       }}
-                      placeholder="مثال: 1015"
+                      placeholder="أرقام فقط (0-9)..."
                       className="w-full px-3.5 py-2 rounded-xl border border-slate-300 font-mono font-bold text-slate-900 focus:ring-2 focus:ring-emerald-500 bg-white"
                     />
                     <p className="text-[10px] text-slate-500 mt-1">
-                      رقم فريد وخاص بالصنف فقط، ولا يمكن أن يحتوي الصنف على أكثر من كود واحد.
+                      رقم فريد وخاص بالصنف (أرقام فقط 0-9 - يمنع استخدام الأحرف تماماً).
                     </p>
                   </div>
 
@@ -1560,9 +1572,13 @@ export const ItemCatalog: React.FC<ItemCatalogProps> = ({
       {/* Camera Barcode Scanner Modal for Search */}
       <CameraBarcodeScanner
         isOpen={isScannerOpen}
+        title="مسح الباركود - البحث عن صنف"
+        allowContinuous={false}
+        defaultContinuous={false}
         onClose={() => setIsScannerOpen(false)}
         onDetected={(scannedBarcode) => {
           setSearchQuery(scannedBarcode);
+          setIsScannerOpen(false);
         }}
       />
 
@@ -1588,6 +1604,13 @@ export const ItemCatalog: React.FC<ItemCatalogProps> = ({
         isOpen={isHeaderSettingsModalOpen}
         onClose={() => setIsHeaderSettingsModalOpen(false)}
         onSave={() => {}}
+      />
+
+      {/* Screen Instructions Modal */}
+      <ScreenInstructionsModal
+        isOpen={isInstructionsOpen}
+        onClose={() => setIsInstructionsOpen(false)}
+        screenKey="catalog"
       />
 
     </div>

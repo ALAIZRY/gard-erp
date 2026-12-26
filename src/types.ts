@@ -1,3 +1,96 @@
+export type SyncStatus = 'pending' | 'synced' | 'conflict';
+
+export type SyncProviderMode = 'none' | 'api' | 'firebase';
+
+export type OutboxEntityType = 'item' | 'session' | 'branch' | 'settings';
+
+export type OutboxOperationType = 'upsert' | 'delete' | 'batch_upsert' | 'batch_delete';
+
+export interface SyncMetadata {
+  branch_id?: string;
+  client_tx_id?: string;
+  sync_status?: SyncStatus;
+  updated_at?: string;
+}
+
+export interface OutboxQueueEntry {
+  client_tx_id: string;
+  branch_id: string;
+  entity_type: OutboxEntityType;
+  entity_id: string;
+  operation: OutboxOperationType;
+  payload: any;
+  sync_status: SyncStatus;
+  attempts: number;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SyncConflictRecord {
+  id: string;
+  client_tx_id: string;
+  branch_id: string;
+  entity_type: OutboxEntityType;
+  entity_id: string;
+  local_payload: any;
+  remote_payload?: any;
+  reason: string;
+  status: 'open' | 'kept_local' | 'accepted_remote';
+  created_at: string;
+  resolved_at?: string;
+}
+
+export interface SyncEndpointConfig {
+  syncProvider: SyncProviderMode;
+  apiBaseUrl: string;
+  branchId: string;
+  batchSize: number;
+  autoSyncEnabled: boolean;
+  apiAuthToken?: string;
+}
+
+export type OperationJournalType =
+  | 'item_add'
+  | 'item_update'
+  | 'item_delete'
+  | 'item_batch_delete'
+  | 'item_batch_import'
+  | 'item_clear_all'
+  | 'item_reset_default'
+  | 'price_change'
+  | 'audit_draft_save'
+  | 'audit_session_complete'
+  | 'audit_session_update'
+  | 'audit_session_delete'
+  | 'audit_sessions_batch_delete'
+  | 'settings_update'
+  | 'branch_update'
+  | 'backup_restore'
+  | 'sync_pull'
+  | 'enterprise_sync'
+  | 'custom';
+
+export interface OperationJournalEntry {
+  id: string;
+  client_tx_id: string;
+  operation_type: OperationJournalType;
+  entity_type: 'item' | 'session' | 'branch' | 'settings' | 'backup' | 'journal';
+  entity_id: string;
+  summary: string;
+  data?: any;
+  user: {
+    id?: string;
+    name: string;
+    role?: string;
+  };
+  device_id: string;
+  branch_id: string;
+  platform: 'android' | 'web';
+  timestamp: string;
+  sync_status: SyncStatus;
+}
+
 export interface ItemUnitDetail {
   unit: string;           // اسم الوحدة (مثل: حبة، كرتون، علبة)
   sellingPrice: number;   // سعر البيع المخصص لهذه الوحدة
@@ -9,7 +102,7 @@ export interface ItemUnitDetail {
   pack?: string;          // سعة العبوة لهذه الوحدة
 }
 
-export interface Item {
+export interface Item extends SyncMetadata {
   id: string;
   code: string;           // رقم الصنف (فريد وواحد فقط لكل صنف)
   name: string;           // اسم الصنف العربي الرئيسي
@@ -38,10 +131,12 @@ export interface Item {
   maxSellingPrice?: number; // أعلى سعر بيع
   minSellingPrice?: number; // أقل سعر بيع
   category?: string;      // التصنيف
+  mainCategory?: string;  // المجموعة الرئيسية
+  subCategory?: string;   // المجموعة الفرعية
   lastUpdated?: string;   // تاريخ آخر تحديث
 }
 
-export interface AuditRecord {
+export interface AuditRecord extends SyncMetadata {
   id: string;
   auditSessionId: string;
   itemId: string;
@@ -63,7 +158,7 @@ export interface AuditRecord {
   createdBy?: string;      // اسم المستخدم الذي أدخل السجل
 }
 
-export interface AuditSession {
+export interface AuditSession extends SyncMetadata {
   id: string;
   title: string;
   date: string;

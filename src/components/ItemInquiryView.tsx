@@ -31,9 +31,12 @@ import {
   Grid,
   ChevronDown,
   ChevronUp,
-  List
+  List,
+  HelpCircle
 } from 'lucide-react';
 import { CameraBarcodeScanner } from './CameraBarcodeScanner';
+import { ScreenInstructionsModal } from './ScreenInstructionsModal';
+import { validateItemBeforeSave, normalizeDigits } from '../utils/itemValidationUtils';
 import { hasUserPermission } from '../utils/userUtils';
 import { useBackButtonClose } from '../hooks/useBackButtonClose';
 import {
@@ -99,6 +102,7 @@ export const ItemInquiryView: React.FC<ItemInquiryViewProps> = ({
   const [editFormInitialCost, setEditFormInitialCost] = useState<number | ''>(0);
   const [editFormPrice, setEditFormPrice] = useState<number | ''>(0);
   const [editSuccessToast, setEditSuccessToast] = useState(false);
+  const [isInstructionsOpen, setIsInstructionsOpen] = useState(false);
 
   // Mobile Back Button handlers for modals & camera scanner
   useBackButtonClose(isScannerOpen, () => setIsScannerOpen(false));
@@ -270,13 +274,28 @@ export const ItemInquiryView: React.FC<ItemInquiryViewProps> = ({
 
   const handleBarcodeScanned = (barcode: string) => {
     setIsScannerOpen(false);
+    if (!barcode) return;
     const cleanBc = barcode.trim().replace(/[\s\-_]/g, '').toLowerCase();
     setSearchQuery(barcode);
 
-    // Auto-select exact barcode match using O(1) indexed barcode map
+    // 1. Auto-select exact barcode match using O(1) indexed barcode map
     const exactMatch = searchIndex.mapByBarcode.get(cleanBc);
     if (exactMatch) {
       handleSelectItem(exactMatch.id);
+      return;
+    }
+
+    // 2. Fallback search across all items for barcode or item code matches
+    const foundItem = items.find((it) => {
+      const barcodes = getItemBarcodes(it);
+      return (
+        barcodes.some((b) => b.replace(/[\s\-_]/g, '').toLowerCase() === cleanBc || b.includes(cleanBc)) ||
+        (it.code && it.code.trim().toLowerCase() === cleanBc)
+      );
+    });
+
+    if (foundItem) {
+      handleSelectItem(foundItem.id);
     }
   };
 
@@ -323,18 +342,34 @@ export const ItemInquiryView: React.FC<ItemInquiryViewProps> = ({
     e.preventDefault();
     if (!editingItemData) return;
 
-    if (!editFormName.trim()) {
-      alert('يرجى إدخال اسم الصنف الرئيسي بالعربي');
+    const cleanCode = normalizeDigits(editFormCode.trim());
+    const cleanName = editFormName.trim();
+    const cleanBarcode = normalizeDigits(editFormBarcode.trim());
+
+    // Comprehensive validation (Requirement 1: منع تكرار الرقم والباركود، Requirement 2: منع استخدام الحروف في رقم الصنف)
+    const validation = validateItemBeforeSave(
+      {
+        id: editingItemData.id,
+        code: cleanCode,
+        name: cleanName,
+        barcode: cleanBarcode,
+        barcodes: cleanBarcode ? [cleanBarcode] : []
+      },
+      items
+    );
+
+    if (!validation.valid) {
+      alert(validation.error || 'خطأ في بيانات الصنف');
       return;
     }
 
     const updated: Item = {
       ...editingItemData,
-      code: editFormCode.trim(),
-      name: editFormName.trim(),
+      code: cleanCode,
+      name: cleanName,
       foreignName: editFormForeignName.trim(),
       category: editFormCategory.trim(),
-      barcode: editFormBarcode.trim(),
+      barcode: cleanBarcode,
       unit: editFormUnit.trim() || 'حبة',
       sellingPrice: editFormSellingPrice === '' ? 0 : Number(editFormSellingPrice),
       initialCost: editFormInitialCost === '' ? 0 : Number(editFormInitialCost),
@@ -480,14 +515,25 @@ export const ItemInquiryView: React.FC<ItemInquiryViewProps> = ({
           </div>
         </div>
 
-        {/* Quick Stats Pill */}
-        {activeItem && (
-          <div className="flex items-center gap-1.5 bg-slate-800/90 px-2.5 py-1 rounded-lg border border-slate-700 text-[11px] font-bold shrink-0 max-w-full sm:max-w-xs">
-            <Eye className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span className="text-slate-400 shrink-0">المختار:</span>
-            <span className="text-emerald-400 font-black truncate">{activeItem.name}</span>
-          </div>
-        )}
+        {/* Top Actions: Selected Item Pill & Compact Instructions Icon */}
+        <div className="flex items-center gap-2 shrink-0">
+          {activeItem && (
+            <div className="flex items-center gap-1.5 bg-slate-800/90 px-2.5 py-1 rounded-lg border border-slate-700 text-[11px] font-bold shrink-0 max-w-full sm:max-w-xs">
+              <Eye className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span className="text-slate-400 shrink-0">المختار:</span>
+              <span className="text-emerald-400 font-black truncate">{activeItem.name}</span>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setIsInstructionsOpen(true)}
+            className="w-7 h-7 flex items-center justify-center bg-indigo-950/80 hover:bg-indigo-900/80 text-indigo-300 rounded-lg border border-indigo-500/30 transition cursor-pointer active:scale-95 shrink-0"
+            title="تعليمات شاشة الاستعلام"
+            aria-label="تعليمات شاشة الاستعلام"
+          >
+            <HelpCircle className="w-4 h-4 text-indigo-300" />
+          </button>
+        </div>
       </div>
 
       {/* Main Search & Barcode Scanner Bar */}
@@ -1198,13 +1244,14 @@ export const ItemInquiryView: React.FC<ItemInquiryViewProps> = ({
       </div>
 
       {/* Barcode Camera Scanner Modal */}
-      {isScannerOpen && (
-        <CameraBarcodeScanner
-          isOpen={isScannerOpen}
-          onDetected={handleBarcodeScanned}
-          onClose={() => setIsScannerOpen(false)}
-        />
-      )}
+      <CameraBarcodeScanner
+        isOpen={isScannerOpen}
+        title="مسح الباركود - شاشة الاستعلام"
+        allowContinuous={false}
+        defaultContinuous={false}
+        onDetected={handleBarcodeScanned}
+        onClose={() => setIsScannerOpen(false)}
+      />
 
       {/* Audited Columns Breakdown Modal Popup */}
       {isColumnsModalOpen && activeItem && (
@@ -1418,15 +1465,20 @@ export const ItemInquiryView: React.FC<ItemInquiryViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {/* Item Code */}
                 <div>
-                  <label className="block text-slate-700 mb-1">كود الصنف / الرقم الفريد</label>
+                  <label className="block text-slate-700 mb-1">كود الصنف (أرقام فقط) *</label>
                   <input
                     type="text"
+                    inputMode="numeric"
                     required
                     value={editFormCode}
-                    onChange={(e) => setEditFormCode(e.target.value)}
+                    onChange={(e) => {
+                      const cleanDigits = e.target.value.replace(/[^0-9٠-٩]/g, '');
+                      setEditFormCode(normalizeDigits(cleanDigits));
+                    }}
                     className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 font-mono focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 outline-none"
-                    placeholder="مثال: 10025"
+                    placeholder="أرقام فقط (0-9)..."
                   />
+                  <span className="text-[10px] text-slate-500 mt-0.5 block">* أرقام فقط (0-9) - يمنع استخدام الأحرف</span>
                 </div>
 
                 {/* Barcode */}
@@ -1594,6 +1646,13 @@ export const ItemInquiryView: React.FC<ItemInquiryViewProps> = ({
           setIsEditBarcodeScannerOpen(false);
         }}
         onClose={() => setIsEditBarcodeScannerOpen(false)}
+      />
+
+      {/* Screen Instructions Modal */}
+      <ScreenInstructionsModal
+        isOpen={isInstructionsOpen}
+        onClose={() => setIsInstructionsOpen(false)}
+        screenKey="inquiry"
       />
     </div>
   );

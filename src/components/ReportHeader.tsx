@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Settings, Upload, Image as ImageIcon, RotateCcw, X, Check, Building2, Phone, MapPin, Warehouse } from 'lucide-react';
+import { markSettingsUnsyncedLocally } from '../utils/storage';
 
 export interface ReportHeaderSettings {
   arabicName: string;
@@ -53,9 +54,71 @@ export const getReportHeaderSettings = (): ReportHeaderSettings => {
 export const saveReportHeaderSettings = (settings: ReportHeaderSettings) => {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    markSettingsUnsyncedLocally();
   } catch (e) {
     console.error('Failed to save header settings', e);
   }
+};
+
+/**
+ * Resize and compress an uploaded logo image so it stays safely below Firestore's 1 MB document limit.
+ */
+export const compressLogoImageFile = (imgFile: File): Promise<string> => {
+  return new Promise((resolve, reject) => {
+    if (imgFile.size > 5 * 1024 * 1024) {
+      reject(new Error('حجم الصورة كبير جداً. يرجى اختيار صورة أقل من 5 ميجابايت.'));
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const rawDataUrl = event.target?.result as string;
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 360;
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            const ratio = Math.min(maxDim / width, maxDim / height);
+            width = Math.round(width * ratio);
+            height = Math.round(height * ratio);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('no-canvas');
+          ctx.drawImage(img, 0, 0, width, height);
+          let compressed = canvas.toDataURL('image/webp', 0.82);
+          if (!compressed.startsWith('data:image/webp')) {
+            compressed = canvas.toDataURL('image/jpeg', 0.8);
+          }
+          if (compressed.length > 260000) {
+            compressed = canvas.toDataURL('image/jpeg', 0.6);
+          }
+          if (compressed.length > 350000) {
+            reject(new Error('حجم الشعار بعد الضغط لا يزال كبيراً للمزامنة السحابية. يرجى اختيار شعار أبسط أو أصغر.'));
+            return;
+          }
+          resolve(compressed);
+        } catch {
+          if (rawDataUrl.length > 300000) {
+            reject(new Error('تعذر ضغط الصورة، يرجى اختيار صورة أصغر من 200 كيلوبايت لضمان المزامنة السحابية.'));
+            return;
+          }
+          resolve(rawDataUrl);
+        }
+      };
+      img.onerror = () => {
+        reject(new Error('تعذر قراءة ملف الصورة. يرجى اختيار صورة صالحة (PNG / JPG / WebP).'));
+      };
+      img.src = rawDataUrl;
+    };
+    reader.onerror = () => {
+      reject(new Error('تعذر قراءة ملف الصورة.'));
+    };
+    reader.readAsDataURL(imgFile);
+  });
 };
 
 interface ReportHeaderProps {
@@ -87,6 +150,13 @@ export const ReportHeader: React.FC<ReportHeaderProps> = ({
     } else {
       setSettings(getReportHeaderSettings());
     }
+    const handleRemoteSettings = () => {
+      if (!customSettings) {
+        setSettings(getReportHeaderSettings());
+      }
+    };
+    window.addEventListener('rama-org-settings-updated', handleRemoteSettings);
+    return () => window.removeEventListener('rama-org-settings-updated', handleRemoteSettings);
   }, [customSettings]);
 
   const currentDateStr = reportDate || new Date().toLocaleDateString('ar-SA');
@@ -218,20 +288,16 @@ export const ReportHeaderSettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 2 * 1024 * 1024) {
-      alert('حجم الصورة كبير جداً، يرجى اختيار صورة أقل من 2 ميجابايت.');
-      return;
+    try {
+      const compressed = await compressLogoImageFile(file);
+      setFormData((prev) => ({ ...prev, logoUrl: compressed }));
+    } catch (err: any) {
+      alert(err?.message || 'تعذر معالجة صورة الشعار.');
     }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      setFormData((prev) => ({ ...prev, logoUrl: reader.result as string }));
-    };
-    reader.readAsDataURL(file);
   };
 
   const handleAddBranch = () => {

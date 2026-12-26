@@ -1,12 +1,30 @@
 @import "tailwindcss";
 
-/* تمكين التمرير الطبيعي والسحب للأسفل على الجوال وWebView */
-html, body, #root {
-  max-width: 100vw;
+/* تمكين التمرير الطبيعي والسلس من الأعلى للأسفل على كافة الأجهزة والجوال وشاشات اللمس وWebView */
+html, body {
+  width: 100%;
+  min-height: 100%;
+  height: auto;
   overflow-x: hidden;
   overflow-y: auto;
+  scroll-behavior: smooth;
   -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   -webkit-tap-highlight-color: transparent;
+}
+
+#root {
+  min-height: 100vh;
+  width: 100%;
+  overflow-x: hidden;
+  overflow-y: visible;
+  display: flex;
+  flex-direction: column;
+}
+
+/* تمكين شريط التمرير الرأسي السلس مع تحسين الاستجابة للمس */
+* {
+  -webkit-overflow-scrolling: touch;
 }
 
 /* تحسين تنسيق الحاويات لمنع الفراغات الطولية والتمرير الأفقي الزائد على الهواتف المحمولة */
@@ -33,6 +51,11 @@ table {
 th, td {
   word-wrap: break-word;
   overflow-wrap: break-word;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 @media print {

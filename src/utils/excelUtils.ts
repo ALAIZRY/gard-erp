@@ -2,6 +2,26 @@ import * as XLSX from 'xlsx';
 import { Item, AuditSession } from '../types';
 import { formatRawBarcode } from './unitUtils';
 import { saveBase64File } from './nativeFilesystem';
+import {
+  containsLetters,
+  isStrictlyNumeric,
+  normalizeDigits,
+  validateItemBeforeSave
+} from './itemValidationUtils';
+
+export interface ExcelRejectedRow {
+  rowNumber: number;
+  code: string;
+  name: string;
+  barcode: string;
+  reason: string;
+}
+
+export interface ExcelParseValidationResult {
+  validItems: Item[];
+  rejectedRows: ExcelRejectedRow[];
+  totalRows: number;
+}
 
 /**
  * Universal helper to save XLSX Workbook on mobile WebViews, Capacitor, and Desktop
@@ -35,8 +55,11 @@ const formatExcelDate = (val: any): string => {
   return String(val).trim();
 };
 
-// Map various possible Arabic/English header names to Item keys
-export const parseExcelFile = (file: File): Promise<Item[]> => {
+export const parseExcelFileWithValidation = (
+  file: File,
+  existingItems: Item[] = [],
+  mode: 'replace' | 'append' = 'append'
+): Promise<ExcelParseValidationResult> => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
 
@@ -45,30 +68,28 @@ export const parseExcelFile = (file: File): Promise<Item[]> => {
         const data = new Uint8Array(e.target?.result as ArrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
 
-        // Use the first sheet
         const firstSheetName = workbook.SheetNames[0];
         const worksheet = workbook.Sheets[firstSheetName];
-
-        // Convert to JSON (array of objects)
         const jsonData = XLSX.utils.sheet_to_json<Record<string, any>>(worksheet, { defval: '' });
 
         if (!jsonData || jsonData.length === 0) {
-          resolve([]);
+          resolve({ validItems: [], rejectedRows: [], totalRows: 0 });
           return;
         }
 
-        const items: Item[] = jsonData.map((row, index) => {
-          // Normalize key names: remove non-alphanumeric/spaces or simplify
+        const validItems: Item[] = [];
+        const rejectedRows: ExcelRejectedRow[] = [];
+        const comparisonPool: Item[] = mode === 'append' ? [...existingItems] : [];
+
+        jsonData.forEach((row, index) => {
+          const rowNumber = index + 2; // Excel row index including header row
           const normalizedRow: Record<string, any> = {};
           Object.keys(row).forEach((key) => {
-            // Replace backslashes or slashes or extra spaces in keys
             const cleanKey = key.replace(/[\\/]/g, '').trim().toLowerCase();
             normalizedRow[cleanKey] = row[key];
-            // Also keep original trimmed lower key
             normalizedRow[key.trim().toLowerCase()] = row[key];
           });
 
-          // Helper to find value by possible header variants
           const getValue = (...keys: string[]): any => {
             for (const k of keys) {
               const target = k.toLowerCase().replace(/[\\/]/g, '');
@@ -83,26 +104,8 @@ export const parseExcelFile = (file: File): Promise<Item[]> => {
           };
 
           const rawCode = getValue('رقم الصنف', 'كود الصنف', 'الكود', 'رقم', 'code', 'item code', 'item_code');
-          const code = rawCode ? formatRawBarcode(rawCode) : `ITEM-${1000 + index}`;
-          
+          const rawCodeStr = rawCode !== undefined && rawCode !== null ? String(rawCode).trim() : '';
           const name = String(getValue('اسم الصنف', 'الاصناف', 'البيان', 'الاسم', 'اسم_الصنف', 'name', 'item name', 'description') || `صنف ${index + 1}`);
-          const foreignName = String(getValue('الاسم الأجنبي', 'الاسم الاجني', 'foreign name', 'foreign') || '');
-          const englishName = String(getValue('الاسم الانجليزي', 'الاسم الإنجليزي', 'english name', 'english') || '') || foreignName;
-          const scientificName = String(getValue('الاسم العلمي', 'اسم علمي', 'scientific name', 'scientific') || '');
-          const specs = String(getValue('المواصفات', 'مواصفات', 'specs', 'specifications') || '');
-          const description = String(getValue('الوصف', 'شرح الصنف', 'description', 'details') || '');
-
-          // Handles "الوح\ة" or "الوحدة" or "الوحدات"
-          const unitRaw = String(
-            getValue('الوح\\ة', 'الوح/ة', 'الوحـة', 'الوحدة', 'الوحدات', 'وحدة', 'unit', 'units') || 'حبة'
-          );
-
-          // Parse multiple units if comma or slash or pipe separated
-          const parsedUnits = unitRaw
-            .split(/[,/،\-+|]/)
-            .map((u) => u.trim())
-            .filter(Boolean);
-          const primaryUnit = parsedUnits[0] || 'حبة';
 
           const rawBarcode = getValue(
             'رقم الباركود',
@@ -128,6 +131,56 @@ export const parseExcelFile = (file: File): Promise<Item[]> => {
           const rawBarcode3 = getValue('بار كود 3', 'باركود 3', 'باركود3', 'barcode3', 'barcode_3');
           const barcode3 = rawBarcode3 ? formatRawBarcode(rawBarcode3) : undefined;
 
+          // Strict check: item code is mandatory and must contain digits only
+          if (!rawCodeStr) {
+            rejectedRows.push({
+              rowNumber,
+              code: '',
+              name,
+              barcode,
+              reason: 'رقم الصنف فارغ! يجب إدخال رقم صنف رقمي فريد لكل صف.'
+            });
+            return;
+          }
+          if (containsLetters(rawCodeStr)) {
+            rejectedRows.push({
+              rowNumber,
+              code: rawCodeStr,
+              name,
+              barcode,
+              reason: `يمنع استخدام الأحرف في رقم الصنف ("${rawCodeStr}"). يجب أن يتكون من أرقام فقط (0-9).`
+            });
+            return;
+          }
+          if (!isStrictlyNumeric(rawCodeStr)) {
+            rejectedRows.push({
+              rowNumber,
+              code: rawCodeStr,
+              name,
+              barcode,
+              reason: `رقم الصنف ("${rawCodeStr}") يحتوي على رموز أو مسافات غير صالحة.`
+            });
+            return;
+          }
+
+          const code = normalizeDigits(rawCodeStr);
+
+          const foreignName = String(getValue('الاسم الأجنبي', 'الاسم الاجني', 'foreign name', 'foreign') || '');
+          const englishName = String(getValue('الاسم الانجليزي', 'الاسم الإنجليزي', 'english name', 'english') || '') || foreignName;
+          const scientificName = String(getValue('الاسم العلمي', 'اسم علمي', 'scientific name', 'scientific') || '');
+          const specs = String(getValue('المواصفات', 'مواصفات', 'specs', 'specifications') || '');
+          const description = String(getValue('الوصف', 'شرح الصنف', 'description', 'details') || '');
+
+          const unitRaw = String(
+            getValue('الوح\\ة', 'الوح/ة', 'الوحـة', 'الوحدة', 'الوحدات', 'وحدة', 'unit', 'units') || 'حبة'
+          );
+
+          const parsedUnits = unitRaw
+            .split(/[,/،\-+|]/)
+            .map((u) => u.trim())
+            .filter(Boolean);
+          const primaryUnit = parsedUnits[0] || 'حبة';
+
           const pack = String(getValue('العبوه', 'العبوة', 'pack', 'packaging') || '1');
 
           const parseNum = (val: any): number => {
@@ -138,12 +191,12 @@ export const parseExcelFile = (file: File): Promise<Item[]> => {
             return isNaN(num) ? 0 : num;
           };
 
-          // Pricing & Stock fields
           const initialCost = parseNum(
             getValue('التكلفة', 'التكلفة الأولية', 'التكلفة الاولية', 'التكلفة الأولي', 'initial cost', 'cost initial', 'cost')
           );
           const price = parseNum(getValue('السعر', 'سعر التكلفة', 'cost', 'price')) || initialCost;
-          const sellingPrice = parseNum(getValue('سعر البيع', 'البيع', 'selling price', 'retail price')) || price * 1.2;
+          // Do not fabricate a 20% markup when selling price is missing or 0 so zero-price audits stay accurate
+          const sellingPrice = parseNum(getValue('سعر البيع', 'البيع', 'selling price', 'retail price'));
 
           const maxSellingPrice = parseNum(
             getValue('اعلى سعر بيع', 'أعلى سعر بيع', 'اعلى سعر', 'أعلى سعر', 'max selling price', 'max_price')
@@ -153,12 +206,11 @@ export const parseExcelFile = (file: File): Promise<Item[]> => {
           );
 
           const qtyNum = parseNum(getValue('الكمية', 'كمية', 'المخزون', 'الرصيد', 'quantity', 'qty', 'stock'));
-
           const batchNo = String(getValue('التشغيلة', 'رقم التشغيلة', 'تشغيلة', 'batch', 'batch_no', 'lot') || '');
           const rawExp = getValue('تاريخ الانتهاء', 'تاريخ انقضاء', 'تاريخ الصلاحية', 'تاريخ_الانتهاء', 'expiry', 'exp_date');
           const expiryDate = formatExcelDate(rawExp);
 
-          return {
+          const candidate: Item = {
             id: `item-${Date.now()}-${index}`,
             code,
             name,
@@ -185,9 +237,38 @@ export const parseExcelFile = (file: File): Promise<Item[]> => {
             minSellingPrice: minSellingPrice > 0 ? Number(minSellingPrice.toFixed(2)) : undefined,
             lastUpdated: new Date().toISOString()
           };
+
+          const validation = validateItemBeforeSave(
+            {
+              id: candidate.id,
+              code: candidate.code,
+              name: candidate.name,
+              barcode: candidate.barcode,
+              barcodes: [candidate.barcode, candidate.barcode1 || '', candidate.barcode2 || '', candidate.barcode3 || ''].filter(Boolean)
+            },
+            comparisonPool
+          );
+
+          if (!validation.valid) {
+            rejectedRows.push({
+              rowNumber,
+              code: candidate.code,
+              name: candidate.name,
+              barcode: candidate.barcode,
+              reason: validation.error || 'بيانات مكررة أو غير صالحة'
+            });
+            return;
+          }
+
+          validItems.push(candidate);
+          comparisonPool.push(candidate);
         });
 
-        resolve(items);
+        resolve({
+          validItems,
+          rejectedRows,
+          totalRows: jsonData.length
+        });
       } catch (err) {
         console.error('Error parsing excel:', err);
         reject(new Error('فشل في قراءة ملف الإكسل. يرجى التأكد من أن الملف صيغته صحيحة (.xlsx, .xls, .csv)'));
@@ -197,6 +278,12 @@ export const parseExcelFile = (file: File): Promise<Item[]> => {
     reader.onerror = () => reject(new Error('حدث خطأ أثناء قراءة الملف.'));
     reader.readAsArrayBuffer(file);
   });
+};
+
+// Map various possible Arabic/English header names to Item keys (backwards-compatible wrapper)
+export const parseExcelFile = async (file: File): Promise<Item[]> => {
+  const result = await parseExcelFileWithValidation(file, [], 'replace');
+  return result.validItems;
 };
 
 export const exportItemsToExcel = (items: Item[], fileName = 'قائمة_الأصناف.xlsx') => {
@@ -284,13 +371,68 @@ export const exportAllSessionsToExcel = (sessions: AuditSession[], fileName?: st
   saveWorkbookToFile(workbook, name);
 };
 
+export const exportZeroPriceAuditedRecordsToExcel = (
+  records: Array<{
+    sessionTitle: string;
+    sessionDate: string;
+    auditorName: string;
+    record: any;
+    isCostZero?: boolean;
+    isPriceZero?: boolean;
+    isBothZero?: boolean;
+  }>,
+  fileName: string = `كشف_المجرودات_الصفرية_${new Date().toISOString().split('T')[0]}.xlsx`
+) => {
+  const data = records.map((item, idx) => {
+    const rec = item.record;
+    const cost = Number(rec.initialCost) || 0;
+    const price = Number(rec.sellingPrice) || 0;
+    const costZero = cost === 0;
+    const priceZero = price === 0;
+
+    let defectType = 'سليم';
+    if (costZero && priceZero) {
+      defectType = 'تكلفة وسعر صفر (0)';
+    } else if (costZero) {
+      defectType = 'تكلفة صفر (0)';
+    } else if (priceZero) {
+      defectType = 'سعر بيع صفر (0)';
+    }
+
+    return {
+      'م': idx + 1,
+      'رقم الصنف': rec.itemCode,
+      'اسم الصنف': rec.itemName,
+      'الباركود': rec.barcode ? `'${rec.barcode}` : '',
+      'الوحدة': rec.unit || 'حبة',
+      'العمود / الرف': rec.columnNo || '1',
+      'كمية الجرد': rec.auditedQty,
+      'سعر التكلفة': cost,
+      'سعر البيع': price,
+      'إجمالي قيمة التكلفة': rec.totalCostValue ?? Number((rec.auditedQty * cost).toFixed(2)),
+      'إجمالي قيمة البيع': rec.totalSellingValue ?? Number((rec.auditedQty * price).toFixed(2)),
+      'نوع الخلل التسعيري': defectType,
+      'جلسة الجرد': item.sessionTitle,
+      'تاريخ الجلسة': item.sessionDate,
+      'القائم بالجرد': rec.createdBy || item.auditorName,
+      'تاريخ الانتهاء': rec.expiryDate || 'غير محدد',
+      'ملاحظات': rec.notes || ''
+    };
+  });
+
+  const worksheet = XLSX.utils.json_to_sheet(data);
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'المجرودات الصفرية');
+  saveWorkbookToFile(workbook, fileName);
+};
+
 export const downloadSampleTemplate = (formatType: 'standard' | 'batch_db' = 'batch_db') => {
   if (formatType === 'batch_db') {
     const sampleRows = [
       {
         'رقم الصنف': '1001',
         'اسم الصنف': 'بنادول إكسترا 24 قرص',
-        'الوح\\ة': 'علبة',
+        'الوحدة': 'علبة',
         'سعر البيع': 15.50,
         'التكلفة': 11.00,
         'اقل سعر بيع': 14.00,
@@ -302,7 +444,7 @@ export const downloadSampleTemplate = (formatType: 'standard' | 'batch_db' = 'ba
       {
         'رقم الصنف': '1002',
         'اسم الصنف': 'فيتامين سي 1000 ملجم',
-        'الوح\\ة': 'حبة',
+        'الوحدة': 'حبة',
         'سعر البيع': 28.00,
         'التكلفة': 20.00,
         'اقل سعر بيع': 25.00,
@@ -321,9 +463,9 @@ export const downloadSampleTemplate = (formatType: 'standard' | 'batch_db' = 'ba
     const sampleRows = [
       {
         'رقم الصنف': '1011',
-        'اسم الصنف': 'عصير برتقال فلوريدا 1 ليتر',
-        'الاسم الأجنبي': 'Florida Orange Juice 1L',
-        'الوحدة': 'حبة',
+        'اسم الصنف': 'باراسيتامول 500 ملجم 20 قرص',
+        'الاسم الأجنبي': 'Paracetamol 500mg 20 Tablets',
+        'الوحدة': 'علبة',
         'رقم الباركود': '6281099887766',
         'العبوه': '1',
         'التكلفة الأولية': 7.50,

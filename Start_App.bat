@@ -1,25 +1,35 @@
 @echo off
-title تطبيق إدارة وجرد الأصناف - صيدلية راما
+chcp 65001 >nul
+title تطبيق إدارة وجرد الأصناف
 cls
 echo =================================================================
-echo        تطبيق إدارة وجرد الأصناف - يعمل بدون إنترنت (Offline)
+echo        تطبيق إدارة وجرد الأصناف - وضع التشغيل الإنتاجي
 echo =================================================================
 echo.
 
 :: Check if node_modules exists, if not install dependencies
 if not exist "node_modules\" (
-    echo [1/2] جاري تثبيت المكونات الأساسية للمرة الأولى...
-    echo يرجى الانتظار قليلاً...
+    echo [1/3] جاري تثبيت المكونات الأساسية للمرة الأولى...
     call npm install
     echo.
 )
 
-echo [2/2] جاري تشغيل التطبيق وفتح المتصفح...
+:: Build production bundle if dist does not exist
+if not exist "dist\index.html" (
+    echo [2/3] جاري تجهيز نسخة التشغيل الإنتاجية...
+    call npm run build
+    if errorlevel 1 (
+        echo حدث خطأ أثناء تجهيز التطبيق.
+        pause
+        exit /b 1
+    )
+    echo.
+)
+
+echo [3/3] جاري تشغيل الخادم الإنتاجي وفتح المتصفح...
 echo.
 
-:: Open browser automatically after 2 seconds
 timeout /t 2 /nobreak >nul
 start http://localhost:3000
 
-:: Start the app server
-call npm run dev
+call npm start

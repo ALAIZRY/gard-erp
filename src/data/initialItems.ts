@@ -64,7 +64,7 @@ export const INITIAL_ITEMS: Item[] = [
   {
     id: 'item-5',
     code: '1005',
-    name: 'معجون أسنان سنسوداين عادلي 75 مل',
+    name: 'معجون أسنان سنسوداين عادي 75 مل',
     foreignName: 'Sensodyne Original Toothpaste 75ml',
     unit: 'علبة',
     barcode: '5000198001234',

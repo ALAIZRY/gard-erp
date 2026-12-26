@@ -1,5 +1,6 @@
 // @ts-ignore
 import html2pdf from 'html2pdf.js';
+import { isNativePlatform, saveBase64File } from './nativeFilesystem';
 
 export interface PDFExportOptions {
   filename?: string;
@@ -196,6 +197,17 @@ export const exportElementToPDF = async (
   };
 
   try {
+    if (isNativePlatform()) {
+      const dataUri: string = await html2pdf().set(opt).from(element).output('datauristring');
+      if (dataUri && dataUri.includes('data:application/pdf')) {
+        const rawBase64 = dataUri.split('base64,')[1];
+        if (rawBase64) {
+          await saveBase64File(pdfFileName, rawBase64, 'application/pdf');
+          return true;
+        }
+      }
+    }
+
     const pdfWorker = html2pdf().set(opt).from(element);
     await pdfWorker.save();
 
@@ -219,8 +231,6 @@ export const exportElementToPDF = async (
     return false;
   }
 };
-
-import { isNativePlatform, saveBase64File } from './nativeFilesystem';
 
 /**
  * Detect if running inside Android WebView, Capacitor, or mobile web

@@ -8,6 +8,7 @@ import {
   FileDown,
   Trash2,
   AlertTriangle,
+  AlertOctagon,
   Search,
   CheckCircle2,
   Eye,
@@ -23,11 +24,21 @@ import {
   Save,
   RotateCcw,
   Plus,
-  Scale
+  Scale,
+  HelpCircle,
+  DollarSign,
+  ArrowUpDown,
+  Tag,
+  Check
 } from 'lucide-react';
-import { exportAuditSessionToExcel, exportAllSessionsToExcel } from '../utils/excelUtils';
+import {
+  exportAuditSessionToExcel,
+  exportAllSessionsToExcel,
+  exportZeroPriceAuditedRecordsToExcel
+} from '../utils/excelUtils';
 import { exportElementToPDF, smartPrintOrExportPDF } from '../utils/pdfUtils';
 import { ReportHeader, ReportFooter, TableReportFooter, ReportHeaderSettingsModal } from './ReportHeader';
+import { ScreenInstructionsModal } from './ScreenInstructionsModal';
 import { hasUserPermission } from '../utils/userUtils';
 import { round2, fmtQty, fmtDiffQty, fmtMoney, fmtDiffMoney } from '../utils/numberUtils';
 
@@ -39,6 +50,7 @@ interface AuditReportsProps {
   onUpdateSession?: (session: AuditSession) => void;
   onReopenSession?: (session: AuditSession) => void;
   onDeleteMultipleSessions?: (sessionIds: string[]) => void;
+  onUpdateCatalogItem?: (item: Item) => void;
 }
 
 export const AuditReports: React.FC<AuditReportsProps> = ({
@@ -48,11 +60,13 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
   onDeleteSession,
   onUpdateSession,
   onReopenSession,
-  onDeleteMultipleSessions
+  onDeleteMultipleSessions,
+  onUpdateCatalogItem
 }) => {
   const [selectedSession, setSelectedSession] = useState<AuditSession | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'sessions' | 'expiry'>('sessions');
+  const [activeTab, setActiveTab] = useState<'sessions' | 'zeroPrice' | 'expiry'>('sessions');
+  const [isInstructionsOpen, setIsInstructionsOpen] = useState(false);
 
   // Modal View & Filter States
   const [viewMode, setViewMode] = useState<'all' | 'grouped'>('all');
@@ -265,6 +279,7 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
   const [isMasterReportModalOpen, setIsMasterReportModalOpen] = useState(false);
   const [masterSearchQuery, setMasterSearchQuery] = useState('');
   const [masterFilterColumn, setMasterFilterColumn] = useState('all');
+  const [masterZeroPriceOnly, setMasterZeroPriceOnly] = useState(false);
 
   // Combined Records across ALL Sessions
   const allAuditedRecordsCombined = useMemo(() => {
@@ -296,9 +311,14 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
       const matchesColumn =
         masterFilterColumn === 'all' || (item.record.columnNo || '1') === masterFilterColumn;
 
-      return matchesSearch && matchesColumn;
+      const matchesZeroPrice = !masterZeroPriceOnly || (
+        (Number(item.record.initialCost) || 0) === 0 ||
+        (Number(item.record.sellingPrice) || 0) === 0
+      );
+
+      return matchesSearch && matchesColumn && matchesZeroPrice;
     });
-  }, [allAuditedRecordsCombined, masterSearchQuery, masterFilterColumn]);
+  }, [allAuditedRecordsCombined, masterSearchQuery, masterFilterColumn, masterZeroPriceOnly]);
 
   const masterColumnsList = useMemo(() => {
     const cols = new Set<string>();
@@ -392,6 +412,188 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
     return map;
   }, [selectedSession]);
 
+  // Zero Cost or Selling Price Audited Records Calculation
+  const allZeroPriceRecords = useMemo(() => {
+    const list: Array<{
+      session: AuditSession;
+      sessionId: string;
+      sessionTitle: string;
+      sessionDate: string;
+      auditorName: string;
+      record: AuditRecord;
+      isCostZero: boolean;
+      isPriceZero: boolean;
+      isBothZero: boolean;
+    }> = [];
+
+    (sessions || []).forEach((s) => {
+      (s.records || []).forEach((r) => {
+        const cost = Number(r.initialCost) || 0;
+        const price = Number(r.sellingPrice) || 0;
+        const isCostZero = cost === 0;
+        const isPriceZero = price === 0;
+
+        if (isCostZero || isPriceZero) {
+          list.push({
+            session: s,
+            sessionId: s.id,
+            sessionTitle: s.title,
+            sessionDate: s.date,
+            auditorName: s.auditorName,
+            record: r,
+            isCostZero,
+            isPriceZero,
+            isBothZero: isCostZero && isPriceZero
+          });
+        }
+      });
+    });
+
+    return list;
+  }, [sessions]);
+
+  // Zero price filters & states
+  const [zeroTypeFilter, setZeroTypeFilter] = useState<'all' | 'cost_zero' | 'price_zero' | 'both_zero'>('all');
+  const [zeroSessionFilter, setZeroSessionFilter] = useState<string>('all');
+  const [zeroColumnFilter, setZeroColumnFilter] = useState<string>('all');
+  const [zeroSearchQuery, setZeroSearchQuery] = useState<string>('');
+  const [zeroSortBy, setZeroSortBy] = useState<'code' | 'name' | 'qty' | 'cost' | 'price' | 'date'>('name');
+  const [zeroSortAsc, setZeroSortAsc] = useState<boolean>(true);
+
+  // Quick price correction modal state
+  const [correctingZeroItem, setCorrectingZeroItem] = useState<{
+    session: AuditSession;
+    record: AuditRecord;
+  } | null>(null);
+  const [correctCostInput, setCorrectCostInput] = useState<number | ''>(0);
+  const [correctPriceInput, setCorrectPriceInput] = useState<number | ''>(0);
+  const [applyCorrectionToCatalog, setApplyCorrectionToCatalog] = useState(true);
+
+  // Dedicated Print Modal for Zero Priced Items
+  const [isZeroReportPrintModalOpen, setIsZeroReportPrintModalOpen] = useState(false);
+
+  // Columns in zero priced items
+  const zeroPriceColumnsList = useMemo(() => {
+    const cols = new Set<string>();
+    allZeroPriceRecords.forEach((item) => {
+      cols.add(item.record.columnNo || '1');
+    });
+    return Array.from(cols).sort((a, b) => {
+      const numA = parseInt(a, 10);
+      const numB = parseInt(b, 10);
+      if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
+      return a.localeCompare(b, 'ar');
+    });
+  }, [allZeroPriceRecords]);
+
+  // Filtered & Sorted Zero Price Records
+  const filteredZeroPriceRecords = useMemo(() => {
+    return allZeroPriceRecords.filter((item) => {
+      // Defect type filter
+      if (zeroTypeFilter === 'cost_zero' && !item.isCostZero) return false;
+      if (zeroTypeFilter === 'price_zero' && !item.isPriceZero) return false;
+      if (zeroTypeFilter === 'both_zero' && !item.isBothZero) return false;
+
+      // Session filter
+      if (zeroSessionFilter !== 'all' && item.sessionId !== zeroSessionFilter) return false;
+
+      // Column filter
+      if (zeroColumnFilter !== 'all' && (item.record.columnNo || '1') !== zeroColumnFilter) return false;
+
+      // Search query
+      if (zeroSearchQuery.trim()) {
+        const q = zeroSearchQuery.toLowerCase().trim();
+        const rec = item.record;
+        const matches =
+          rec.itemCode?.toLowerCase().includes(q) ||
+          rec.itemName?.toLowerCase().includes(q) ||
+          (rec.barcode && rec.barcode.includes(q)) ||
+          item.sessionTitle?.toLowerCase().includes(q) ||
+          (rec.columnNo && rec.columnNo.toString().includes(q));
+        if (!matches) return false;
+      }
+
+      return true;
+    }).sort((a, b) => {
+      let comparison = 0;
+      if (zeroSortBy === 'code') {
+        comparison = (a.record.itemCode || '').localeCompare(b.record.itemCode || '', 'ar');
+      } else if (zeroSortBy === 'name') {
+        comparison = (a.record.itemName || '').localeCompare(b.record.itemName || '', 'ar');
+      } else if (zeroSortBy === 'qty') {
+        comparison = a.record.auditedQty - b.record.auditedQty;
+      } else if (zeroSortBy === 'cost') {
+        comparison = (Number(a.record.initialCost) || 0) - (Number(b.record.initialCost) || 0);
+      } else if (zeroSortBy === 'price') {
+        comparison = (Number(a.record.sellingPrice) || 0) - (Number(b.record.sellingPrice) || 0);
+      } else if (zeroSortBy === 'date') {
+        comparison = (a.sessionDate || '').localeCompare(b.sessionDate || '');
+      }
+      return zeroSortAsc ? comparison : -comparison;
+    });
+  }, [allZeroPriceRecords, zeroTypeFilter, zeroSessionFilter, zeroColumnFilter, zeroSearchQuery, zeroSortBy, zeroSortAsc]);
+
+  // Summary counts for zero price metrics
+  const zeroCostCount = useMemo(() => allZeroPriceRecords.filter((r) => r.isCostZero).length, [allZeroPriceRecords]);
+  const zeroPriceCount = useMemo(() => allZeroPriceRecords.filter((r) => r.isPriceZero).length, [allZeroPriceRecords]);
+  const zeroBothCount = useMemo(() => allZeroPriceRecords.filter((r) => r.isBothZero).length, [allZeroPriceRecords]);
+  const zeroTotalQty = useMemo(() => allZeroPriceRecords.reduce((sum, r) => sum + (Number(r.record.auditedQty) || 0), 0), [allZeroPriceRecords]);
+
+  // Handlers for quick price correction
+  const handleOpenCorrectZeroItem = (item: { session: AuditSession; record: AuditRecord }) => {
+    setCorrectingZeroItem(item);
+    setCorrectCostInput(item.record.initialCost || '');
+    setCorrectPriceInput(item.record.sellingPrice || '');
+    setApplyCorrectionToCatalog(true);
+  };
+
+  const handleSaveZeroItemCorrection = () => {
+    if (!correctingZeroItem) return;
+    const newCost = correctCostInput === '' ? 0 : Math.max(0, Number(correctCostInput));
+    const newPrice = correctPriceInput === '' ? 0 : Math.max(0, Number(correctPriceInput));
+
+    const targetSession = sessions.find((s) => s.id === correctingZeroItem.session.id) || correctingZeroItem.session;
+    const updatedRecords = targetSession.records.map((r) => {
+      if (r.id === correctingZeroItem.record.id) {
+        return {
+          ...r,
+          initialCost: newCost,
+          sellingPrice: newPrice,
+          totalCostValue: Number(((r.auditedQty || 0) * newCost).toFixed(2)),
+          totalSellingValue: Number(((r.auditedQty || 0) * newPrice).toFixed(2))
+        };
+      }
+      return r;
+    });
+
+    const updatedSession: AuditSession = {
+      ...targetSession,
+      records: updatedRecords
+    };
+
+    if (onUpdateSession) {
+      onUpdateSession(updatedSession);
+    }
+
+    if (applyCorrectionToCatalog && onUpdateCatalogItem) {
+      const catItem = (catalogItems || []).find(
+        (it) => it.id === correctingZeroItem.record.itemId || it.code === correctingZeroItem.record.itemCode
+      );
+      if (catItem) {
+        const updatedCatItem: Item = {
+          ...catItem,
+          initialCost: newCost,
+          sellingPrice: newPrice,
+          price: newPrice,
+          lastUpdated: new Date().toISOString()
+        };
+        onUpdateCatalogItem(updatedCatItem);
+      }
+    }
+
+    setCorrectingZeroItem(null);
+  };
+
   return (
     <div className="space-y-3 sm:space-y-4">
       
@@ -436,11 +638,21 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
               <FileDown className="w-4 h-4 text-emerald-400" />
               <span>إكسل شامل</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setIsInstructionsOpen(true)}
+              className="w-8 h-8 flex items-center justify-center bg-indigo-950/80 hover:bg-indigo-900/80 text-indigo-300 rounded-xl border border-indigo-500/30 transition cursor-pointer active:scale-95 shrink-0"
+              title="تعليمات شاشة التقارير"
+              aria-label="تعليمات شاشة التقارير"
+            >
+              <HelpCircle className="w-4 h-4 text-indigo-300" />
+            </button>
           </div>
         </div>
 
         {/* KPI Cards */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3">
         
         <div className="bg-white p-3 sm:p-3.5 rounded-xl border border-slate-200/80 shadow-xs flex items-center gap-3">
           <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold shrink-0">
@@ -474,6 +686,30 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
           </div>
         </div>
 
+        <div
+          onClick={() => setActiveTab('zeroPrice')}
+          className={`p-3 sm:p-3.5 rounded-xl border shadow-xs flex items-center gap-3 cursor-pointer transition hover:scale-[1.02] ${
+            allZeroPriceRecords.length > 0
+              ? 'bg-rose-50/80 border-rose-300'
+              : 'bg-white border-slate-200/80'
+          }`}
+          title="انقر لعرض كشف المجرودات ذات التكلفة أو سعر البيع الصفري"
+        >
+          <div className={`w-9 h-9 sm:w-10 sm:h-10 rounded-lg flex items-center justify-center font-bold shrink-0 ${
+            allZeroPriceRecords.length > 0 ? 'bg-rose-600 text-white' : 'bg-slate-100 text-slate-500'
+          }`}>
+            <AlertOctagon className="w-4 h-4 sm:w-5 sm:h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold text-slate-500 truncate">مجرودات بتكلفة/سعر صفر</p>
+            <h3 className={`text-lg sm:text-xl font-black mt-0.5 ${
+              allZeroPriceRecords.length > 0 ? 'text-rose-700' : 'text-slate-900'
+            }`}>
+              {allZeroPriceRecords.length}
+            </h3>
+          </div>
+        </div>
+
         <div className="bg-white p-3 sm:p-3.5 rounded-xl border border-slate-200/80 shadow-xs flex items-center gap-3">
           <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center font-bold shrink-0">
             <AlertTriangle className="w-4 h-4 sm:w-5 sm:h-5" />
@@ -488,7 +724,7 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
 
       {/* Tabs Switcher */}
       <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4">
-        <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl text-xs font-bold w-full sm:w-auto">
+        <div className="flex flex-wrap items-center gap-2 bg-slate-100 p-1 rounded-xl text-xs font-bold w-full sm:w-auto">
           <button
             onClick={() => setActiveTab('sessions')}
             className={`flex-1 sm:flex-none px-4 py-2 rounded-lg transition ${
@@ -498,6 +734,25 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
             }`}
           >
             سجلات الجرد المخزني ({sessions.length})
+          </button>
+
+          <button
+            onClick={() => setActiveTab('zeroPrice')}
+            className={`flex-1 sm:flex-none px-4 py-2 rounded-lg transition flex items-center justify-center gap-1.5 ${
+              activeTab === 'zeroPrice'
+                ? 'bg-rose-600 text-white font-black shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <AlertOctagon className="w-3.5 h-3.5" />
+            <span>كشف المجرودات الصفرية</span>
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+              allZeroPriceRecords.length > 0
+                ? activeTab === 'zeroPrice' ? 'bg-white text-rose-700' : 'bg-rose-100 text-rose-700'
+                : 'bg-emerald-100 text-emerald-800'
+            }`}>
+              {allZeroPriceRecords.length}
+            </span>
           </button>
 
           <button
@@ -642,7 +897,422 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
         </div>
       )}
 
-      {/* Tab 2: Expiration Warnings */}
+      {/* Tab 2: Zero Priced Items Report (كشف المجرودات الصفرية) */}
+      {activeTab === 'zeroPrice' && (
+        <div className="space-y-4">
+          {/* Zero Price Banner */}
+          <div className="bg-gradient-to-r from-slate-900 via-rose-950 to-slate-900 text-white p-4 sm:p-5 rounded-2xl border border-rose-500/30 shadow-md flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center justify-center font-bold shrink-0">
+                <AlertOctagon className="w-6 h-6 text-rose-400" />
+              </div>
+              <div>
+                <h3 className="font-black text-base sm:text-lg text-white flex flex-wrap items-center gap-2">
+                  <span>كشف المجرودات ذات التكلفة أو سعر البيع الصفري (0)</span>
+                  <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-mono font-bold border ${
+                    allZeroPriceRecords.length > 0
+                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                      : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                  }`}>
+                    {allZeroPriceRecords.length > 0
+                      ? `${allZeroPriceRecords.length} بند غير مسعر`
+                      : 'كافة الأصناف مسعرة'}
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  حصر وتدقيق شامل لجميع بنود الجرد التي تكلفتها أو سعر بيعها يساوي صفر (0)؛ لتصحيح التسعير وحماية هوامش الربح قبل الاعتماد المالي النهائي.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+              <button
+                type="button"
+                onClick={() => setIsZeroReportPrintModalOpen(true)}
+                disabled={filteredZeroPriceRecords.length === 0}
+                className="flex-1 md:flex-none px-4 py-2.5 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-black text-xs rounded-xl shadow-lg transition cursor-pointer flex items-center justify-center gap-2 active:scale-95"
+                title="طباعة كشف رسمي بالأصناف المجرودة غير المسعرة"
+              >
+                <Printer className="w-4 h-4 text-white" />
+                <span>طباعة كشف الأصناف الصفرية</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => exportZeroPriceAuditedRecordsToExcel(filteredZeroPriceRecords)}
+                disabled={filteredZeroPriceRecords.length === 0}
+                className="flex-1 md:flex-none px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-rose-300 font-bold text-xs rounded-xl border border-rose-500/30 transition cursor-pointer flex items-center justify-center gap-1.5"
+                title="تصدير كشف المجرودات الصفرية لملف Excel"
+              >
+                <FileDown className="w-4 h-4 text-rose-400" />
+                <span>تصدير إكسل</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsInstructionsOpen(true)}
+                className="w-8 h-8 flex items-center justify-center bg-indigo-950/80 hover:bg-indigo-900/80 text-indigo-300 rounded-xl border border-indigo-500/30 transition cursor-pointer active:scale-95 shrink-0"
+                title="تعليمات كشف الأصناف الصفرية"
+                aria-label="تعليمات كشف الأصناف الصفرية"
+              >
+                <HelpCircle className="w-4 h-4 text-indigo-300" />
+              </button>
+            </div>
+          </div>
+
+          {/* KPI Statistics for Zero Priced Items */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+            <div className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-xs flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center font-bold shrink-0">
+                <AlertOctagon className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold text-slate-500 truncate">إجمالي الأصناف الصفرية</p>
+                <h4 className="text-base sm:text-lg font-black text-rose-700">{allZeroPriceRecords.length}</h4>
+              </div>
+            </div>
+
+            <div className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-xs flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-red-100 text-red-700 flex items-center justify-center font-bold shrink-0">
+                <Tag className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold text-slate-500 truncate">التكلفة = 0 فقط</p>
+                <h4 className="text-base sm:text-lg font-black text-red-700">{zeroCostCount}</h4>
+              </div>
+            </div>
+
+            <div className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-xs flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center font-bold shrink-0">
+                <DollarSign className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold text-slate-500 truncate">سعر البيع = 0 فقط</p>
+                <h4 className="text-base sm:text-lg font-black text-amber-700">{zeroPriceCount}</h4>
+              </div>
+            </div>
+
+            <div className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-xs flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-purple-100 text-purple-700 flex items-center justify-center font-bold shrink-0">
+                <AlertTriangle className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold text-slate-500 truncate">كلاهما معاً = 0</p>
+                <h4 className="text-base sm:text-lg font-black text-purple-700">{zeroBothCount}</h4>
+              </div>
+            </div>
+
+            <div className="bg-white p-3 rounded-xl border border-slate-200/80 shadow-xs flex items-center gap-2.5 col-span-2 sm:col-span-1">
+              <div className="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold shrink-0">
+                <Layers className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold text-slate-500 truncate">إجمالي الكميات المجرودة</p>
+                <h4 className="text-base sm:text-lg font-black text-slate-900">{zeroTotalQty}</h4>
+              </div>
+            </div>
+          </div>
+
+          {/* Filtering and Controls Bar */}
+          <div className="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-sm space-y-3">
+            <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+              {/* Search Box */}
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-2.5" />
+                <input
+                  type="text"
+                  value={zeroSearchQuery}
+                  onChange={(e) => setZeroSearchQuery(e.target.value)}
+                  placeholder="ابحث برقم الصنف، الاسم، الباركود، اسم الجلسة، رقم العمود..."
+                  className="w-full pr-9 pl-3 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-900 focus:ring-2 focus:ring-rose-500 focus:outline-none"
+                />
+                {zeroSearchQuery && (
+                  <button
+                    onClick={() => setZeroSearchQuery('')}
+                    className="absolute left-3 top-2 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              {/* Defect Type Quick Filters */}
+              <div className="flex flex-wrap items-center gap-1.5 bg-slate-100 p-1 rounded-xl text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => setZeroTypeFilter('all')}
+                  className={`px-3 py-1.5 rounded-lg transition ${
+                    zeroTypeFilter === 'all'
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  الجميع ({allZeroPriceRecords.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZeroTypeFilter('cost_zero')}
+                  className={`px-3 py-1.5 rounded-lg transition ${
+                    zeroTypeFilter === 'cost_zero'
+                      ? 'bg-red-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  التكلفة = 0 ({zeroCostCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZeroTypeFilter('price_zero')}
+                  className={`px-3 py-1.5 rounded-lg transition ${
+                    zeroTypeFilter === 'price_zero'
+                      ? 'bg-amber-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  سعر البيع = 0 ({zeroPriceCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZeroTypeFilter('both_zero')}
+                  className={`px-3 py-1.5 rounded-lg transition ${
+                    zeroTypeFilter === 'both_zero'
+                      ? 'bg-purple-700 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  كلاهما صفر ({zeroBothCount})
+                </button>
+              </div>
+            </div>
+
+            {/* Sub-Filters: Session & Column & Sorting */}
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 text-xs">
+              <div className="flex items-center gap-1.5 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200">
+                <Filter className="w-3.5 h-3.5 text-slate-500" />
+                <span className="text-slate-500 font-bold text-[11px]">الجلسة:</span>
+                <select
+                  value={zeroSessionFilter}
+                  onChange={(e) => setZeroSessionFilter(e.target.value)}
+                  className="bg-transparent font-bold text-slate-900 focus:outline-none cursor-pointer"
+                >
+                  <option value="all">كافة الجلسات ({sessions.length})</option>
+                  {sessions.map((s) => {
+                    const countInSession = allZeroPriceRecords.filter((r) => r.sessionId === s.id).length;
+                    return (
+                      <option key={s.id} value={s.id}>
+                        {s.title} ({countInSession} صفري)
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {zeroPriceColumnsList.length > 0 && (
+                <div className="flex items-center gap-1.5 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200">
+                  <Columns className="w-3.5 h-3.5 text-slate-500" />
+                  <span className="text-slate-500 font-bold text-[11px]">العمود:</span>
+                  <select
+                    value={zeroColumnFilter}
+                    onChange={(e) => setZeroColumnFilter(e.target.value)}
+                    className="bg-transparent font-bold text-slate-900 focus:outline-none cursor-pointer"
+                  >
+                    <option value="all">كافة الأعمدة والرفوف</option>
+                    {zeroPriceColumnsList.map((col) => {
+                      const countInCol = allZeroPriceRecords.filter((r) => (r.record.columnNo || '1') === col).length;
+                      return (
+                        <option key={col} value={col}>
+                          عمود رقم {col} ({countInCol})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
+
+              <div className="flex items-center gap-1.5 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200 mr-auto">
+                <ArrowUpDown className="w-3.5 h-3.5 text-slate-500" />
+                <span className="text-slate-500 font-bold text-[11px]">ترتيب حسب:</span>
+                <select
+                  value={zeroSortBy}
+                  onChange={(e) => setZeroSortBy(e.target.value as any)}
+                  className="bg-transparent font-bold text-slate-900 focus:outline-none cursor-pointer"
+                >
+                  <option value="name">اسم الصنف</option>
+                  <option value="code">رقم الصنف</option>
+                  <option value="qty">كمية الجرد</option>
+                  <option value="cost">سعر التكلفة</option>
+                  <option value="price">سعر البيع</option>
+                  <option value="date">تاريخ الجلسة</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setZeroSortAsc(!zeroSortAsc)}
+                  className="text-slate-600 hover:text-slate-900 font-bold px-1"
+                  title={zeroSortAsc ? 'تصاعدي' : 'تنازلي'}
+                >
+                  {zeroSortAsc ? '↑ تصاعدي' : '↓ تنازلي'}
+                </button>
+              </div>
+
+              {(zeroSearchQuery || zeroTypeFilter !== 'all' || zeroSessionFilter !== 'all' || zeroColumnFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZeroSearchQuery('');
+                    setZeroTypeFilter('all');
+                    setZeroSessionFilter('all');
+                    setZeroColumnFilter('all');
+                  }}
+                  className="text-xs text-rose-600 hover:text-rose-700 font-bold flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-rose-50"
+                >
+                  <X className="w-3 h-3" />
+                  <span>إلغاء التصفية</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Results Table */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+            {allZeroPriceRecords.length === 0 ? (
+              <div className="p-12 text-center text-slate-500 space-y-3">
+                <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto">
+                  <CheckCircle2 className="w-9 h-9" />
+                </div>
+                <h4 className="font-black text-lg text-slate-900">ممتاز! لا توجد مجرودات بتكلفة أو سعر صفري</h4>
+                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                  كافة الأصناف التي تم جردها عبر كافة الجلسات المسجلة تحمل تكلفة وسعر بيع صحيحين أكبر من صفر (0).
+                </p>
+              </div>
+            ) : filteredZeroPriceRecords.length === 0 ? (
+              <div className="p-10 text-center text-slate-500 space-y-2">
+                <Filter className="w-10 h-10 text-slate-300 mx-auto" />
+                <h4 className="font-bold text-sm text-slate-800">لا توجد نتائج مطابقة للتصفية</h4>
+                <p className="text-xs text-slate-400">جرب تغيير كلمات البحث أو إلغاء فلاتر الأعمدة ونوع الخلل.</p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                    <tr>
+                      <th className="py-3 px-3 text-center w-12">م</th>
+                      <th className="py-3 px-3">رقم الصنف</th>
+                      <th className="py-3 px-3">اسم الصنف</th>
+                      <th className="py-3 px-3">الباركود</th>
+                      <th className="py-3 px-3">الوحدة</th>
+                      <th className="py-3 px-3 text-center">العمود/الرف</th>
+                      <th className="py-3 px-3 text-center">كمية الجرد</th>
+                      <th className="py-3 px-3 text-center">سعر التكلفة</th>
+                      <th className="py-3 px-3 text-center">سعر البيع</th>
+                      <th className="py-3 px-3 text-center">نوع الخلل</th>
+                      <th className="py-3 px-3">جلسة الجرد</th>
+                      <th className="py-3 px-3 text-center">إجراء تصحيحي</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredZeroPriceRecords.map((item, idx) => {
+                      const rec = item.record;
+                      return (
+                        <tr
+                          key={`${item.sessionId}-${rec.id || idx}`}
+                          className="hover:bg-rose-50/40 transition"
+                        >
+                          <td className="py-3 px-3 text-center font-mono text-slate-400 font-bold text-xs">
+                            {idx + 1}
+                          </td>
+                          <td className="py-3 px-3">
+                            <span className="font-mono font-bold text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-200 text-xs">
+                              {rec.itemCode}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3">
+                            <span className="font-bold text-slate-900 block text-xs">{rec.itemName}</span>
+                            {rec.foreignName && (
+                              <span className="text-[10px] text-slate-400 font-mono block">{rec.foreignName}</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 font-mono text-slate-600 text-xs">
+                            {rec.barcode ? rec.barcode : <span className="text-slate-300">-</span>}
+                          </td>
+                          <td className="py-3 px-3 font-bold text-slate-700">
+                            {rec.unit || 'حبة'}
+                          </td>
+                          <td className="py-3 px-3 text-center">
+                            <span className="bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded font-mono font-bold text-xs border border-indigo-200">
+                              عمود {rec.columnNo || '1'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 text-center font-black text-slate-900 text-xs">
+                            {fmtQty(rec.auditedQty)}
+                          </td>
+                          <td className="py-3 px-3 text-center">
+                            {item.isCostZero ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-red-100 text-red-800 font-black text-[11px] border border-red-300">
+                                <AlertTriangle className="w-3 h-3 text-red-600 shrink-0" />
+                                <span>0.00 ر.س (صفر)</span>
+                              </span>
+                            ) : (
+                              <span className="font-bold text-slate-800 text-xs font-mono">
+                                {fmtMoney(rec.initialCost)}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-center">
+                            {item.isPriceZero ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-100 text-amber-900 font-black text-[11px] border border-amber-300">
+                                <AlertOctagon className="w-3 h-3 text-amber-600 shrink-0" />
+                                <span>0.00 ر.س (صفر)</span>
+                              </span>
+                            ) : (
+                              <span className="font-bold text-emerald-700 text-xs font-mono">
+                                {fmtMoney(rec.sellingPrice)}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-center">
+                            {item.isBothZero ? (
+                              <span className="px-2 py-0.5 bg-rose-600 text-white rounded font-bold text-[10px]">
+                                تكلفة وسعر صفر
+                              </span>
+                            ) : item.isCostZero ? (
+                              <span className="px-2 py-0.5 bg-red-500 text-white rounded font-bold text-[10px]">
+                                التكلفة صفر
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 bg-amber-500 text-slate-950 rounded font-bold text-[10px]">
+                                سعر البيع صفر
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3">
+                            <span className="font-bold text-slate-800 text-xs block">{item.sessionTitle}</span>
+                            <span className="text-[10px] text-slate-400 font-mono block">
+                              {item.sessionDate} • {rec.createdBy || item.auditorName}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 text-center">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenCorrectZeroItem(item)}
+                              className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-black text-[11px] rounded-lg border border-emerald-300 transition flex items-center justify-center gap-1 mx-auto cursor-pointer active:scale-95 shadow-2xs"
+                              title="تصحيح سعر التكلفة والبيع مباشرة وحفظها بالجلسة والكتالوج"
+                            >
+                              <Edit3 className="w-3.5 h-3.5 text-emerald-700" />
+                              <span>تصحيح السعر</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 3: Expiration Warnings */}
       {activeTab === 'expiry' && (
         <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
@@ -1839,6 +2509,18 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
                         مطابقة العجز والفائض
                       </span>
                     </label>
+
+                    <label className="flex items-center gap-1.5 cursor-pointer select-none text-xs font-bold bg-rose-950/60 px-2.5 py-1 rounded-xl border border-rose-500/60">
+                      <input
+                        type="checkbox"
+                        checked={masterZeroPriceOnly}
+                        onChange={(e) => setMasterZeroPriceOnly(e.target.checked)}
+                        className="w-3.5 h-3.5 rounded text-rose-500 focus:ring-rose-400 bg-slate-900 border-rose-500 cursor-pointer"
+                      />
+                      <span className={masterZeroPriceOnly ? 'text-rose-300 font-black' : 'text-slate-300'}>
+                        أصناف صفرية فقط (0)
+                      </span>
+                    </label>
                   </div>
                 </div>
 
@@ -2697,6 +3379,303 @@ export const AuditReports: React.FC<AuditReportsProps> = ({
           </div>
         </div>
       )}
+
+      {/* Quick Price Correction Modal for Zero Price Items */}
+      {correctingZeroItem && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="bg-emerald-600 text-white p-4 flex items-center justify-between font-bold">
+              <div className="flex items-center gap-2">
+                <Edit3 className="w-5 h-5 text-white" />
+                <div>
+                  <h3 className="font-extrabold text-base">تصحيح أسعار الصنف المجرود</h3>
+                  <p className="text-xs text-emerald-100 font-medium">
+                    {correctingZeroItem.record.itemName} ({correctingZeroItem.record.itemCode})
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setCorrectingZeroItem(null)}
+                className="text-white hover:bg-emerald-700 p-1 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="bg-slate-50 p-3 rounded-2xl border border-slate-200 text-xs space-y-1">
+                <div className="flex items-center justify-between text-slate-600">
+                  <span>جلسة الجرد:</span>
+                  <span className="font-bold text-slate-900">{correctingZeroItem.session.title}</span>
+                </div>
+                <div className="flex items-center justify-between text-slate-600">
+                  <span>الكمية المجرودة:</span>
+                  <span className="font-bold text-slate-900">{correctingZeroItem.record.auditedQty} {correctingZeroItem.record.unit || 'حبة'}</span>
+                </div>
+                {correctingZeroItem.record.barcode && (
+                  <div className="flex items-center justify-between text-slate-600 font-mono">
+                    <span>الباركود:</span>
+                    <span className="font-bold text-slate-800">{correctingZeroItem.record.barcode}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center justify-between">
+                    <span>سعر التكلفة (ر.س)</span>
+                    {Number(correctCostInput) === 0 && (
+                      <span className="text-[10px] text-red-600 font-black">صفر!</span>
+                    )}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={correctCostInput}
+                    onChange={(e) => setCorrectCostInput(e.target.value === '' ? '' : Number(e.target.value))}
+                    className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-sm font-bold font-mono text-slate-900 focus:ring-2 focus:ring-emerald-500 focus:outline-none bg-white"
+                    placeholder="0.00"
+                    autoFocus
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center justify-between">
+                    <span>سعر البيع (ر.س)</span>
+                    {Number(correctPriceInput) === 0 && (
+                      <span className="text-[10px] text-amber-600 font-black">صفر!</span>
+                    )}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={correctPriceInput}
+                    onChange={(e) => setCorrectPriceInput(e.target.value === '' ? '' : Number(e.target.value))}
+                    className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-sm font-bold font-mono text-slate-900 focus:ring-2 focus:ring-emerald-500 focus:outline-none bg-white"
+                    placeholder="0.00"
+                  />
+                </div>
+              </div>
+
+              {/* Checkbox: Also apply to catalog */}
+              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 cursor-pointer text-xs font-bold text-emerald-950 select-none">
+                <input
+                  type="checkbox"
+                  checked={applyCorrectionToCatalog}
+                  onChange={(e) => setApplyCorrectionToCatalog(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500 border-slate-300"
+                />
+                <div>
+                  <span className="block">تحديث الأسعار في بطاقة الصنف بالكتالوج الرئيسي أيضاً</span>
+                  <span className="text-[10px] text-emerald-700 font-normal">
+                    يتم تصحيح التسعير في قاعدة بيانات الأصناف ليظهر السعر الجديد تلقائياً في شاشات الكتالوج والجرد والاستعلام.
+                  </span>
+                </div>
+              </label>
+            </div>
+
+            <div className="p-4 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCorrectingZeroItem(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveZeroItemCorrection}
+                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition flex items-center gap-1.5 shadow-sm cursor-pointer active:scale-95"
+              >
+                <Save className="w-4 h-4" />
+                <span>حفظ وتصحيح السعر</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Zero Price Items Official Printable Modal */}
+      {isZeroReportPrintModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto print:p-0 print:bg-white print:static print:overflow-visible dir-rtl">
+          <div id="printable-zero-price-report" className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-6xl w-full overflow-hidden my-4 sm:my-6 print:m-0 print:p-0 print:border-none print:shadow-none print:max-w-none print:overflow-visible">
+            
+            {/* Modal Top Bar - Hidden on print */}
+            <div className="bg-slate-900 text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 print:hidden">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center justify-center font-bold">
+                  <Printer className="w-5 h-5 text-rose-400" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base sm:text-lg text-white">كشف ومحضر الأصناف المجرودة ذات التكلفة أو سعر البيع الصفري (0)</h3>
+                  <p className="text-xs text-slate-400">
+                    عدد الأصناف: {filteredZeroPriceRecords.length} • إجمالي الكميات المجرودة غير المسعرة: {filteredZeroPriceRecords.reduce((s, r) => s + (Number(r.record.auditedQty) || 0), 0)}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => exportZeroPriceAuditedRecordsToExcel(filteredZeroPriceRecords)}
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-rose-300 font-bold text-xs rounded-xl border border-slate-700 transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileDown className="w-3.5 h-3.5" />
+                  <span>تصدير إكسل</span>
+                </button>
+
+                <button
+                  onClick={() => smartPrintOrExportPDF('printable-zero-price-report', 'كشف_المجرودات_الصفرية.pdf')}
+                  className="px-4 py-1.5 bg-rose-600 hover:bg-rose-500 text-white font-black text-xs rounded-xl shadow-lg transition flex items-center gap-1.5 cursor-pointer active:scale-95"
+                >
+                  <Printer className="w-4 h-4 text-white" />
+                  <span>طباعة / حفظ PDF</span>
+                </button>
+
+                <button
+                  onClick={() => setIsZeroReportPrintModalOpen(false)}
+                  className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-4 sm:p-6 space-y-4 max-h-[85vh] overflow-y-auto print:p-0 print:space-y-2 print:max-h-none print:overflow-visible bg-white">
+              {/* Report Header for Print */}
+              <ReportHeader
+                reportTitle="كشف ومحضر الأصناف المجرودة ذات التكلفة أو سعر البيع الصفري (0)"
+                reportDate={new Date().toLocaleDateString('ar-SA')}
+                onOpenSettings={() => setIsHeaderSettingsModalOpen(true)}
+                hideEditButton={true}
+              />
+
+              {/* Info Summary Block */}
+              <div className="bg-slate-50 border border-slate-300 rounded-lg p-2.5 text-xs space-y-1 print:bg-white print:border-slate-400">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-slate-800">
+                  <div className="bg-white py-1 px-2.5 rounded-md border border-slate-200 flex items-center justify-between">
+                    <span className="text-slate-500 font-bold text-[11px]">تاريخ الكشف:</span>
+                    <span className="font-mono font-bold text-slate-900">{new Date().toLocaleDateString('ar-SA')}</span>
+                  </div>
+                  <div className="bg-white py-1 px-2.5 rounded-md border border-slate-200 flex items-center justify-between">
+                    <span className="text-slate-500 font-bold text-[11px]">نوع السند:</span>
+                    <span className="font-bold text-rose-800">محضر تسعير أصناف مجرودة صفرية</span>
+                  </div>
+                  <div className="bg-white py-1 px-2.5 rounded-md border border-slate-200 flex items-center justify-between">
+                    <span className="text-slate-500 font-bold text-[11px]">عدد الأصناف:</span>
+                    <span className="font-mono font-bold text-slate-900">{filteredZeroPriceRecords.length} صنف</span>
+                  </div>
+                  <div className="bg-white py-1 px-2.5 rounded-md border border-slate-200 flex items-center justify-between">
+                    <span className="text-slate-500 font-bold text-[11px]">إجمالي الكمية:</span>
+                    <span className="font-mono font-bold text-slate-900">{filteredZeroPriceRecords.reduce((s, r) => s + (Number(r.record.auditedQty) || 0), 0)} قطعة</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Printable Table */}
+              <div className="border border-slate-700 rounded-xl overflow-x-auto print:overflow-visible">
+                <table className="w-full text-right text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-slate-800 text-white font-bold print:bg-slate-200 print:text-black">
+                      <th className="py-2.5 px-2 text-center w-10 border border-slate-600 print:border-slate-400">م</th>
+                      <th className="py-2.5 px-2 border border-slate-600 print:border-slate-400">رقم الصنف</th>
+                      <th className="py-2.5 px-3 border border-slate-600 print:border-slate-400">اسم الصنف</th>
+                      <th className="py-2.5 px-2 font-mono border border-slate-600 print:border-slate-400">الباركود</th>
+                      <th className="py-2.5 px-2 border border-slate-600 print:border-slate-400">الوحدة</th>
+                      <th className="py-2.5 px-2 text-center border border-slate-600 print:border-slate-400">العمود</th>
+                      <th className="py-2.5 px-2 text-center border border-slate-600 print:border-slate-400">الكمية</th>
+                      <th className="py-2.5 px-2 text-center border border-slate-600 print:border-slate-400">التكلفة</th>
+                      <th className="py-2.5 px-2 text-center border border-slate-600 print:border-slate-400">سعر البيع</th>
+                      <th className="py-2.5 px-2 text-center border border-slate-600 print:border-slate-400">نوع الخلل</th>
+                      <th className="py-2.5 px-2 border border-slate-600 print:border-slate-400">جلسة الجرد</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredZeroPriceRecords.map((item, index) => {
+                      const rec = item.record;
+                      return (
+                        <tr key={index} className="border-b border-slate-300 print:border-slate-400 hover:bg-slate-50">
+                          <td className="py-2 px-2 text-center font-mono font-bold border border-slate-300 print:border-slate-400">
+                            {index + 1}
+                          </td>
+                          <td className="py-2 px-2 font-mono font-bold text-slate-900 border border-slate-300 print:border-slate-400">
+                            {rec.itemCode}
+                          </td>
+                          <td className="py-2 px-3 font-bold text-slate-900 border border-slate-300 print:border-slate-400">
+                            {rec.itemName}
+                          </td>
+                          <td className="py-2 px-2 font-mono text-slate-700 text-[11px] border border-slate-300 print:border-slate-400">
+                            {rec.barcode || '-'}
+                          </td>
+                          <td className="py-2 px-2 font-bold text-slate-700 border border-slate-300 print:border-slate-400">
+                            {rec.unit || 'حبة'}
+                          </td>
+                          <td className="py-2 px-2 text-center font-mono font-bold border border-slate-300 print:border-slate-400">
+                            {rec.columnNo || '1'}
+                          </td>
+                          <td className="py-2 px-2 text-center font-mono font-black text-slate-900 border border-slate-300 print:border-slate-400">
+                            {rec.auditedQty}
+                          </td>
+                          <td className="py-2 px-2 text-center font-mono font-bold border border-slate-300 print:border-slate-400">
+                            {item.isCostZero ? (
+                              <span className="font-black text-red-700">0.00 (صفر)</span>
+                            ) : (
+                              fmtMoney(rec.initialCost)
+                            )}
+                          </td>
+                          <td className="py-2 px-2 text-center font-mono font-bold border border-slate-300 print:border-slate-400">
+                            {item.isPriceZero ? (
+                              <span className="font-black text-amber-700">0.00 (صفر)</span>
+                            ) : (
+                              fmtMoney(rec.sellingPrice)
+                            )}
+                          </td>
+                          <td className="py-2 px-2 text-center font-bold text-[11px] border border-slate-300 print:border-slate-400">
+                            {item.isBothZero ? 'تكلفة وسعر صفر' : item.isCostZero ? 'تكلفة صفر' : 'سعر بيع صفر'}
+                          </td>
+                          <td className="py-2 px-2 text-[11px] text-slate-700 border border-slate-300 print:border-slate-400">
+                            {item.sessionTitle} ({item.sessionDate})
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-slate-100 font-bold border-t-2 border-slate-600 print:bg-slate-200">
+                      <td colSpan={6} className="py-2.5 px-3 text-left font-black border border-slate-400">
+                        الإجمالي:
+                      </td>
+                      <td className="py-2.5 px-2 text-center font-black font-mono border border-slate-400">
+                        {filteredZeroPriceRecords.reduce((s, r) => s + (Number(r.record.auditedQty) || 0), 0)}
+                      </td>
+                      <td colSpan={4} className="py-2.5 px-3 text-slate-600 text-[11px] border border-slate-400">
+                        عدد السجلات الصفرية: {filteredZeroPriceRecords.length} سجل
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+
+              {/* Table Report Footer with Signatures */}
+              <TableReportFooter
+                totalItemsCount={filteredZeroPriceRecords.length}
+                totalQuantity={filteredZeroPriceRecords.reduce((s, r) => s + (Number(r.record.auditedQty) || 0), 0)}
+                totalCostValue={0}
+                totalSellingValue={0}
+                hideFinancialTotals={true}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Screen Instructions Modal */}
+      <ScreenInstructionsModal
+        isOpen={isInstructionsOpen}
+        onClose={() => setIsInstructionsOpen(false)}
+        screenKey="reports"
+      />
 
     </div>
   );

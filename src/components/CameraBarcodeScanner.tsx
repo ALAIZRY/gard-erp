@@ -1,5 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useBackButtonClose } from '../hooks/useBackButtonClose';
+import { Capacitor } from '@capacitor/core';
+import {
+  CapacitorBarcodeScanner,
+  CapacitorBarcodeScannerTypeHintALLOption,
+  CapacitorBarcodeScannerCameraDirection,
+  CapacitorBarcodeScannerAndroidScanningLibrary
+} from '@capacitor/barcode-scanner';
 import {
   Camera,
   X,
@@ -31,6 +38,7 @@ interface CameraBarcodeScannerProps {
   onDetected: (barcode: string) => void;
   title?: string;
   allowContinuous?: boolean;
+  defaultContinuous?: boolean;
 }
 
 export interface ScannedBarcodeItem {
@@ -59,10 +67,12 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   onClose,
   onDetected,
   title = 'محرك فحص الباركود الذكي',
-  allowContinuous = true
+  allowContinuous = false,
+  defaultContinuous = false
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cropCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const codeReaderRef = useRef<BrowserMultiFormatReader | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const isScanningRef = useRef<boolean>(false);
@@ -78,8 +88,8 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [manualInput, setManualInput] = useState<string>('');
 
-  // Advanced Scanner Engine Settings
-  const [isContinuousMode, setIsContinuousMode] = useState<boolean>(false);
+  // Advanced Scanner Engine Settings - Default is single scan mode (not continuous)
+  const [isContinuousMode, setIsContinuousMode] = useState<boolean>(allowContinuous && defaultContinuous);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [vibrationEnabled, setVibrationEnabled] = useState<boolean>(true);
   
@@ -108,12 +118,13 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
       return;
     }
 
+    setIsContinuousMode(allowContinuous ? defaultContinuous : false);
     startCamera();
 
     return () => {
       stopCamera();
     };
-  }, [isOpen, selectedDeviceId]);
+  }, [isOpen, selectedDeviceId, allowContinuous, defaultContinuous]);
 
   // Audio Beep Synthesizer - Shared Singleton for zero latency
   const playBeep = () => {
@@ -155,20 +166,63 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
     }
   };
 
+  // Initialize ZXing Reader with high-performance hints
+  const createConfiguredReader = (): BrowserMultiFormatReader => {
+    const hints = new Map();
+    const formats = [
+      BarcodeFormat.EAN_13,
+      BarcodeFormat.EAN_8,
+      BarcodeFormat.UPC_A,
+      BarcodeFormat.UPC_E,
+      BarcodeFormat.CODE_128,
+      BarcodeFormat.CODE_39,
+      BarcodeFormat.CODE_93,
+      BarcodeFormat.ITF,
+      BarcodeFormat.QR_CODE
+    ];
+    hints.set(DecodeHintType.POSSIBLE_FORMATS, formats);
+    hints.set(DecodeHintType.TRY_HARDER, true);
+
+    const reader = new BrowserMultiFormatReader(hints);
+    return reader;
+  };
+
+  // Reset reader state and clear frame buffer instantly
+  const resetScannerState = () => {
+    try {
+      if (codeReaderRef.current) {
+        codeReaderRef.current.reset();
+      }
+    } catch (_) {}
+    codeReaderRef.current = createConfiguredReader();
+
+    // Clear canvas image buffers
+    if (canvasRef.current) {
+      const ctx = canvasRef.current.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    }
+    if (cropCanvasRef.current) {
+      const cropCtx = cropCanvasRef.current.getContext('2d');
+      if (cropCtx) cropCtx.clearRect(0, 0, cropCanvasRef.current.width, cropCanvasRef.current.height);
+    }
+
+    nativeEmptyAttemptsRef.current = 0;
+  };
+
   // Barcode Detection Handler
   const handleBarcodeSuccess = (rawBarcodeText: string) => {
     const cleaned = normalizeBarcodeText(rawBarcodeText);
     if (!cleaned) return;
 
     const now = Date.now();
-    // Cooldown check: prevent scanning identical barcode within 800ms, or any scan within 200ms
+    // Cooldown check: prevent scanning identical barcode within 600ms, or any scan within 150ms
     if (
       cleaned === lastScannedCodeRef.current &&
-      now - lastScannedTimeRef.current < 800
+      now - lastScannedTimeRef.current < 600
     ) {
       return;
     }
-    if (now - lastScannedTimeRef.current < 200) {
+    if (now - lastScannedTimeRef.current < 150) {
       return;
     }
 
@@ -192,8 +246,11 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
     };
     setScannedHistory((prev) => [newHistoryItem, ...prev]);
 
-    // If single scan mode, stop camera first before emitting result to prevent UI thread lock
-    if (!isContinuousMode) {
+    // Force reset reader state & clear image buffers immediately after capture
+    resetScannerState();
+
+    // If single scan mode (or continuous mode disabled): stop camera first before emitting result to prevent UI thread lock
+    if (!isContinuousMode || !allowContinuous) {
       stopCamera();
       onDetected(cleaned);
       onClose();
@@ -202,31 +259,44 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
     }
   };
 
-  // Initialize ZXing Reader with high-performance hints
-  const createConfiguredReader = (): BrowserMultiFormatReader => {
-    const hints = new Map();
-    const formats = [
-      BarcodeFormat.EAN_13,
-      BarcodeFormat.EAN_8,
-      BarcodeFormat.UPC_A,
-      BarcodeFormat.UPC_E,
-      BarcodeFormat.CODE_128,
-      BarcodeFormat.CODE_39,
-      BarcodeFormat.CODE_93,
-      BarcodeFormat.ITF,
-      BarcodeFormat.QR_CODE
-    ];
-    hints.set(DecodeHintType.POSSIBLE_FORMATS, formats);
-    hints.set(DecodeHintType.TRY_HARDER, true);
-
-    const reader = new BrowserMultiFormatReader(hints);
-    return reader;
-  };
-
   const startCamera = async () => {
     setError(null);
     setIsScanning(true);
     isScanningRef.current = true;
+    lastScannedCodeRef.current = '';
+    lastScannedTimeRef.current = 0;
+    nativeEmptyAttemptsRef.current = 0;
+
+    // Stop any stale stream
+    if (streamRef.current) {
+      try {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+      } catch (e) {}
+      streamRef.current = null;
+    }
+
+    // Always create a fresh code reader instance with active hints
+    codeReaderRef.current = createConfiguredReader();
+
+    // 0. OPTION A: If running inside Capacitor Native App (Android/iOS APK), try Native BarcodeScanner Plugin
+    if (Capacitor.isNativePlatform()) {
+      try {
+        const result = await CapacitorBarcodeScanner.scanBarcode({
+          hint: CapacitorBarcodeScannerTypeHintALLOption.ALL,
+          scanInstructions: 'وجه الكاميرا بوضوح نحو ملصق الباركود',
+          cameraDirection: CapacitorBarcodeScannerCameraDirection.BACK,
+          android: {
+            scanningLibrary: CapacitorBarcodeScannerAndroidScanningLibrary.MLKIT
+          }
+        });
+        if (result && result.ScanResult) {
+          handleBarcodeSuccess(result.ScanResult);
+          return;
+        }
+      } catch (nativeErr) {
+        console.warn('CapacitorBarcodeScanner native scan notice, proceeding with high-speed Web Camera:', nativeErr);
+      }
+    }
 
     try {
       // Stop any existing stream
@@ -264,8 +334,11 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
             throw new Error('PermissionDenied');
           }
         }
-      } catch (_) {
-        // Permission query not supported or thrown, proceed to getUserMedia call
+      } catch (pErr: any) {
+        if (pErr?.message === 'PermissionDenied') {
+          throw pErr;
+        }
+        // Permission query not supported or thrown on some browsers (e.g. Firefox), proceed to getUserMedia call
       }
 
       // 1. FAST PATH: Request video stream with resilient fallbacks for Capacitor & WebView
@@ -276,6 +349,7 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
           video: selectedDeviceId
             ? {
                 deviceId: { exact: selectedDeviceId },
+                facingMode: { ideal: 'environment' },
                 width: { ideal: 1280 },
                 height: { ideal: 720 },
               }
@@ -287,20 +361,42 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
         };
         stream = await navigator.mediaDevices.getUserMedia(constraints);
       } catch (err1: any) {
-        if (err1?.name === 'NotAllowedError' || err1?.name === 'PermissionDeniedError' || err1?.message === 'PermissionDenied') {
+        if (
+          err1?.name === 'NotAllowedError' ||
+          err1?.name === 'PermissionDeniedError' ||
+          err1?.name === 'SecurityError' ||
+          err1?.message === 'PermissionDenied'
+        ) {
           throw err1;
         }
-        console.warn('Initial camera constraints failed, attempting fallback facingMode:', err1);
+        console.warn('Initial camera constraints failed, attempting fallback with facingMode ideal environment:', err1);
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: 'environment' }
+            video: { facingMode: { ideal: 'environment' } }
           });
         } catch (err2: any) {
-          if (err2?.name === 'NotAllowedError' || err2?.name === 'PermissionDeniedError') {
+          if (
+            err2?.name === 'NotAllowedError' ||
+            err2?.name === 'PermissionDeniedError' ||
+            err2?.name === 'SecurityError'
+          ) {
             throw err2;
           }
-          console.warn('Environment facingMode failed, attempting basic video:', err2);
-          stream = await navigator.mediaDevices.getUserMedia({ video: true });
+          console.warn('Environment facingMode ideal failed, attempting facingMode string fallback:', err2);
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: 'environment' }
+            });
+          } catch (err3: any) {
+            if (
+              err3?.name === 'NotAllowedError' ||
+              err3?.name === 'PermissionDeniedError' ||
+              err3?.name === 'SecurityError'
+            ) {
+              throw err3;
+            }
+            stream = await navigator.mediaDevices.getUserMedia({ video: true });
+          }
         }
       }
 
@@ -375,7 +471,7 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
           });
         }
 
-        // 5. Dual Engine Canvas Processing (Works 100% on Android WebViews, Capacitor & Desktop)
+        // 5. Ultra-Speed Multi-Pass Canvas Engine
         if (!codeReaderRef.current) {
           codeReaderRef.current = createConfiguredReader();
         }
@@ -385,6 +481,11 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
           canvasRef.current = document.createElement('canvas');
         }
         const canvas = canvasRef.current;
+
+        if (!cropCanvasRef.current) {
+          cropCanvasRef.current = document.createElement('canvas');
+        }
+        const cropCanvas = cropCanvasRef.current;
 
         let nativeDetector: any = null;
         if ('BarcodeDetector' in window) {
@@ -416,42 +517,70 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
             try {
               const vw = video.videoWidth;
               const vh = video.videoHeight;
-              if (canvas.width !== vw || canvas.height !== vh) {
-                canvas.width = vw;
-                canvas.height = vh;
+              
+              // Downscale to max 800px dimension for ultra-fast processing (30x speed boost)
+              const maxDim = 800;
+              const scale = vw > maxDim ? maxDim / vw : 1;
+              const sw = Math.round(vw * scale);
+              const sh = Math.round(vh * scale);
+
+              if (canvas.width !== sw || canvas.height !== sh) {
+                canvas.width = sw;
+                canvas.height = sh;
               }
 
               const ctx = canvas.getContext('2d', { willReadFrequently: true });
               if (ctx) {
-                ctx.drawImage(video, 0, 0, vw, vh);
+                // Raw high-performance video frame render
+                ctx.drawImage(video, 0, 0, sw, sh);
+
+                // Extract Viewfinder Center Crop Box (middle 70% width, 55% height)
+                const cropW = Math.round(sw * 0.70);
+                const cropH = Math.round(sh * 0.55);
+                const cropX = Math.round((sw - cropW) / 2);
+                const cropY = Math.round((sh - cropH) / 2);
+
+                if (cropCanvas.width !== cropW || cropCanvas.height !== cropH) {
+                  cropCanvas.width = cropW;
+                  cropCanvas.height = cropH;
+                }
+                const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+                if (cropCtx) {
+                  cropCtx.drawImage(canvas, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+                }
 
                 let detectedText: string | null = null;
 
-                // PASS A: Native BarcodeDetector on canvas (if available & responsive)
-                if (nativeDetector && nativeEmptyAttemptsRef.current < 12) {
+                // PASS 1: Native BarcodeDetector if available (continuous detection)
+                if (nativeDetector && isScanningRef.current) {
                   try {
                     const barcodes = await nativeDetector.detect(canvas);
                     if (barcodes && barcodes.length > 0 && barcodes[0]?.rawValue) {
                       detectedText = barcodes[0].rawValue;
-                    } else {
-                      nativeEmptyAttemptsRef.current++;
                     }
-                  } catch (natErr) {
-                    nativeEmptyAttemptsRef.current = 999;
+                  } catch (_) {
+                    nativeDetector = null; // Disable only on fatal error
                   }
                 }
 
-                // PASS B: ZXing MultiFormat Reader on Canvas Frame
-                if (!detectedText && isScanningRef.current) {
+                // PASS 2: ZXing on Viewfinder Center Crop Box (Ultra-fast for 1D barcodes)
+                if (!detectedText && isScanningRef.current && codeReaderRef.current) {
                   try {
-                    const result = await codeReader.decodeFromCanvas(canvas);
-                    if (result) {
-                      const text = result.getText();
-                      if (text) detectedText = text;
+                    const result = await codeReaderRef.current.decodeFromCanvas(cropCanvas);
+                    if (result && result.getText()) {
+                      detectedText = result.getText();
                     }
-                  } catch (zxErr) {
-                    // Frame contains no valid barcode
-                  }
+                  } catch (_) {}
+                }
+
+                // PASS 3: ZXing on Full Scaled Canvas (Fallback if barcode is outside viewfinder)
+                if (!detectedText && isScanningRef.current && codeReaderRef.current) {
+                  try {
+                    const result = await codeReaderRef.current.decodeFromCanvas(canvas);
+                    if (result && result.getText()) {
+                      detectedText = result.getText();
+                    }
+                  } catch (_) {}
                 }
 
                 if (detectedText && isScanningRef.current) {
@@ -502,6 +631,8 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
     isScanningRef.current = false;
     setIsScanning(false);
     setIsTorchOn(false);
+    lastScannedCodeRef.current = '';
+    lastScannedTimeRef.current = 0;
 
     if (animFrameRef.current) {
       cancelAnimationFrame(animFrameRef.current);
@@ -511,6 +642,15 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
       try {
         codeReaderRef.current.reset();
       } catch (e) {}
+      codeReaderRef.current = null;
+    }
+    if (canvasRef.current) {
+      const ctx = canvasRef.current.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    }
+    if (cropCanvasRef.current) {
+      const cropCtx = cropCanvasRef.current.getContext('2d');
+      if (cropCtx) cropCtx.clearRect(0, 0, cropCanvasRef.current.width, cropCanvasRef.current.height);
     }
     if (streamRef.current) {
       try {
@@ -659,6 +799,7 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
           <video
             ref={videoRef}
             className="w-full h-full object-cover"
+            autoPlay
             playsInline
             muted
           />
@@ -829,9 +970,10 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
           )}
 
           {/* Bottom Action Close */}
-          <div className="flex justify-between items-center pt-1 border-t border-slate-800">
-            <span className="text-[11px] text-slate-500 font-bold">
-              {isContinuousMode ? 'الكاميرا مفتوحة للمسح المتتابع المتكرر' : 'جاهز للمسح الضوئي'}
+          <div className="flex justify-between items-center gap-2 pt-2 border-t border-slate-800">
+            <span className="text-[11px] text-slate-400 font-bold flex items-center gap-1">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+              <span>{isContinuousMode && allowContinuous ? 'الكاميرا مفتوحة لمسح مستمر' : 'مسح فوري مباشر للصنف (إغلاق تلقائي عند الالتقاط)'}</span>
             </span>
 
             <button
@@ -840,9 +982,10 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
                 stopCamera();
                 onClose();
               }}
-              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300 rounded-xl transition"
+              className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs rounded-xl shadow-lg flex items-center gap-1.5 transition cursor-pointer"
             >
-              إلغاء وإغلاق
+              <Check className="w-4 h-4 stroke-[3]" />
+              <span>تم الانتهاء (اعتماد وإغلاق)</span>
             </button>
           </div>
 

@@ -1,13 +1,13 @@
 import React, { useRef, useState, useEffect } from 'react';
-import { Package, Search, FileSpreadsheet, ClipboardCheck, BarChart3, Plus, RefreshCw, Layers, Download, Upload, Code, Building2, ChevronDown, Wrench, User, LogOut, Wifi, WifiOff, HardDrive, ShieldCheck, SlidersHorizontal, Share2, Check, Key } from 'lucide-react';
+import { Package, Search, ClipboardCheck, BarChart3, Plus, RefreshCw, Layers, Download, Upload, Building2, ChevronDown, Wrench, User, LogOut, HardDrive, ShieldCheck, SlidersHorizontal, Check, Key, Camera, Cloud, WifiOff, AlertCircle } from 'lucide-react';
 import { exportFullOfflineBackup, importFullOfflineBackup } from '../utils/storage';
-import { downloadStandaloneHTMLApp } from '../utils/htmlExport';
 import { Item, AuditSession } from '../types';
 import { hasUserPermission, getUserByUsername, ALL_PERMISSIONS } from '../utils/userUtils';
+import { useEnterprise } from '../contexts/EnterpriseContext';
 
 interface HeaderProps {
-  activeTab: 'catalog' | 'inquiry' | 'import' | 'audit' | 'reports';
-  setActiveTab: (tab: 'catalog' | 'inquiry' | 'import' | 'audit' | 'reports') => void;
+  activeTab: 'catalog' | 'definitions' | 'inquiry' | 'import' | 'audit' | 'reports';
+  setActiveTab: (tab: 'catalog' | 'definitions' | 'inquiry' | 'import' | 'audit' | 'reports') => void;
   itemsCount: number;
   activeAuditCount: number;
   onResetData: () => void;
@@ -19,6 +19,8 @@ interface HeaderProps {
   currentUser?: { username: string; role: string; permissions?: string[] } | null;
   onLogout?: () => void;
   onOpenUsersManagement?: () => void;
+  onOpenQuickScan?: () => void;
+  onOpenEnterpriseConnect?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -34,29 +36,16 @@ export const Header: React.FC<HeaderProps> = ({
   items,
   auditSessions,
   currentUser,
-  onLogout
+  onLogout,
+  onOpenQuickScan,
+  onOpenEnterpriseConnect
 }) => {
+  const { isEnterpriseMode, activeOrg, myMembership, orgMembers, syncStatus } = useEnterprise();
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
   const [isToolsOpen, setIsToolsOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
   const userDropdownRef = useRef<HTMLDivElement | null>(null);
-
-  // Network Status
-  const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
-
-  useEffect(() => {
-    const handleOnline = () => setIsOnline(true);
-    const handleOffline = () => setIsOnline(false);
-
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-
-    return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-    };
-  }, []);
 
   // Close dropdowns on click outside
   useEffect(() => {
@@ -92,39 +81,10 @@ export const Header: React.FC<HeaderProps> = ({
     }
   };
 
-  const handleDownloadSingleHTML = () => {
-    downloadStandaloneHTMLApp(items, auditSessions);
-    setIsToolsOpen(false);
-  };
-
-  const handleShareApp = async () => {
-    const shareUrl = window.location.origin + window.location.pathname;
-    const shareData = {
-      title: 'تطبيق إدارة وجرد الأصناف - صيدلية راما',
-      text: 'تطبيق نظام إدارة وجرد الأصناف للجوال بدون نت مع المسح الضوئي للباركود والبحث بالذكاء الاصطناعي',
-      url: shareUrl
-    };
-
-    if (navigator.share) {
-      try {
-        await navigator.share(shareData);
-      } catch (err) {
-        // User cancelled share
-      }
-    } else {
-      try {
-        await navigator.clipboard.writeText(shareUrl);
-        alert('تم نسخ رابط مشاركة التطبيق بنجاح إلى الحافظة!\n\nالرابط: ' + shareUrl);
-      } catch (err) {
-        alert('رابط التطبيق لمشاركته:\n' + shareUrl);
-      }
-    }
-  };
-
   return (
     <header className="bg-slate-900 text-white shadow-sm border-b border-slate-800 sticky top-0 z-30">
       <div className="max-w-7xl mx-auto px-2.5 sm:px-3">
-        <div className="flex items-center justify-between h-14 sm:h-15 gap-1.5">
+        <div className="flex items-center justify-between h-12 md:h-14 gap-1.5">
           
           {/* Zone 1: Brand Title (Single text element) */}
           <div className="flex items-center gap-1.5 shrink-0">
@@ -147,10 +107,22 @@ export const Header: React.FC<HeaderProps> = ({
               }`}
             >
               <Package className="w-3.5 h-3.5" />
-              <span>الأصناف</span>
+              <span>الكتالوج</span>
               <span className="px-1.5 py-0.2 text-[10px] rounded-full bg-slate-900/40 text-current">
                 {itemsCount}
               </span>
+            </button>
+
+            <button
+              onClick={() => setActiveTab('definitions')}
+              className={`flex items-center gap-1.5 px-2 py-0.5 rounded-lg font-bold text-xs transition-all whitespace-nowrap shrink-0 ${
+                activeTab === 'definitions'
+                  ? 'bg-emerald-500 text-slate-950 shadow-xs'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-700/50'
+              }`}
+            >
+              <Plus className="w-3.5 h-3.5 text-emerald-400 stroke-[2.5]" />
+              <span>بيانات الأصناف</span>
             </button>
 
             <button
@@ -210,21 +182,88 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Zone 3: Primary Actions (1-2 actions) */}
           <div className="flex items-center gap-1.5 shrink-0">
 
-            {/* Offline & Storage Indicator Pill */}
-            <div className="hidden sm:flex items-center gap-1 bg-slate-800/90 border border-emerald-500/30 px-2 py-0.5 rounded-lg text-[11px] font-bold text-emerald-400 shrink-0 shadow-xs" title="النظام يدعم التخزين المحلي والعمل بدون إنترنت 100%">
-              <HardDrive className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <span>تخزين محلي أوفلاين</span>
-              {isOnline ? (
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" title="متصل بالشبكة"></span>
-              ) : (
-                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse ml-0.5" title="يعمل أوفلاين بدون نت"></span>
-              )}
-            </div>
+            {/* Quick Barcode Scanner Button */}
+            {onOpenQuickScan && (
+              <button
+                type="button"
+                onClick={onOpenQuickScan}
+                className="flex items-center gap-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs px-2.5 py-1 rounded-lg transition active:scale-95 shadow-xs cursor-pointer"
+                title="مسح الباركود السريع وعرض بيانات الصنف فوراً"
+              >
+                <Camera className="w-3.5 h-3.5 stroke-[2.5]" />
+                <span className="hidden sm:inline">مسح باركود</span>
+              </button>
+            )}
+
+            {/* Enterprise Real-Time Sync Status Badge / Local Connect CTA */}
+            {isEnterpriseMode && activeOrg ? (
+              <button
+                type="button"
+                onClick={onOpenUsersManagement}
+                className={`hidden sm:flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11px] font-bold shrink-0 shadow-xs border cursor-pointer transition ${
+                  syncStatus === 'offline'
+                    ? 'bg-amber-950/70 border-amber-500/40 text-amber-300'
+                    : syncStatus === 'error'
+                    ? 'bg-rose-950/70 border-rose-500/40 text-rose-300'
+                    : 'bg-slate-800/90 border-emerald-500/30 text-emerald-300 hover:bg-slate-800'
+                }`}
+                title={`نظام مؤسسي مشترك: ${activeOrg.name} (${orgMembers.length} موظف متصل)`}
+              >
+                {syncStatus === 'syncing' || syncStatus === 'connecting' ? (
+                  <RefreshCw className="w-3.5 h-3.5 text-emerald-400 animate-spin shrink-0" />
+                ) : syncStatus === 'offline' ? (
+                  <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                ) : syncStatus === 'error' ? (
+                  <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                ) : (
+                  <Cloud className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                )}
+                <span className="max-w-[130px] truncate">
+                  {syncStatus === 'syncing'
+                    ? 'جاري المزامنة...'
+                    : syncStatus === 'offline'
+                    ? 'أوفلاين (محفوظ)'
+                    : activeOrg.name}
+                </span>
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    syncStatus === 'offline'
+                      ? 'bg-amber-400'
+                      : syncStatus === 'error'
+                      ? 'bg-rose-400'
+                      : 'bg-emerald-400 animate-pulse'
+                  }`}
+                />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenEnterpriseConnect}
+                className="hidden sm:flex items-center gap-1.5 bg-slate-800/90 hover:bg-slate-700 border border-slate-700 px-2.5 py-0.5 rounded-lg text-[11px] font-bold text-slate-300 hover:text-emerald-300 shrink-0 shadow-xs cursor-pointer transition"
+                title="الوضع المحلي الفردي — اضغط للربط المؤسسي ومزامنة الموظفين"
+              >
+                <HardDrive className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>وضع محلي · تفعيل المزامنة</span>
+              </button>
+            )}
             
             {/* User Profile Badge & Profile Data Popover */}
             {currentUser && (() => {
               const fullUser = getUserByUsername(currentUser.username);
-              const userPermKeys = fullUser?.permissions || currentUser.permissions || [];
+              const displayName =
+                isEnterpriseMode && myMembership
+                  ? myMembership.displayName
+                  : fullUser?.name || currentUser.username;
+              const displayRole =
+                isEnterpriseMode && myMembership
+                  ? myMembership.role
+                  : fullUser?.role || currentUser.role || 'مستخدم';
+              const userPermKeys =
+                isEnterpriseMode && myMembership
+                  ? myMembership.isAdmin
+                    ? ALL_PERMISSIONS.map((p) => p.key)
+                    : myMembership.permissions || []
+                  : fullUser?.permissions || currentUser.permissions || [];
               const activePermObjects = ALL_PERMISSIONS.filter((p) => userPermKeys.includes(p.key));
 
               return (
@@ -240,10 +279,10 @@ export const Header: React.FC<HeaderProps> = ({
                     </div>
                     <div className="flex flex-col leading-none text-right hidden lg:flex">
                       <span className="font-bold text-slate-100 max-w-[90px] truncate">
-                        {fullUser?.name || currentUser.username}
+                        {displayName}
                       </span>
                       <span className="text-[9px] text-emerald-400 font-semibold max-w-[90px] truncate">
-                        {fullUser?.role || currentUser.role || 'مستخدم'}
+                        {displayRole}
                       </span>
                     </div>
                     <ChevronDown className="w-3 h-3 text-slate-400" />
@@ -260,13 +299,13 @@ export const Header: React.FC<HeaderProps> = ({
                           </div>
                           <div className="space-y-0.5 text-right">
                             <h4 className="font-black text-sm text-white">
-                              {fullUser?.name || currentUser.username}
+                              {displayName}
                             </h4>
                             <p className="text-[11px] text-emerald-400 font-semibold flex items-center gap-1">
-                              <span>الصفة: {fullUser?.role || currentUser.role || 'مستخدم النظام'}</span>
+                              <span>الصفة: {displayRole}</span>
                             </p>
                             <p className="text-[10px] font-mono text-slate-400 dir-ltr text-right">
-                              @{currentUser.username}
+                              {isEnterpriseMode && myMembership ? myMembership.email : `@${currentUser.username}`}
                             </p>
                           </div>
                         </div>
@@ -274,11 +313,17 @@ export const Header: React.FC<HeaderProps> = ({
 
                       {/* Account Status Badge */}
                       <div className="bg-slate-800/80 p-2.5 rounded-xl border border-slate-700/80 space-y-1 text-[11px]">
+                        {isEnterpriseMode && activeOrg && (
+                          <div className="flex items-center justify-between border-b border-slate-700/60 pb-1.5 mb-1">
+                            <span className="text-slate-400 font-bold">المؤسسة:</span>
+                            <span className="font-bold text-emerald-300 truncate max-w-[160px]">{activeOrg.name}</span>
+                          </div>
+                        )}
                         <div className="flex items-center justify-between">
                           <span className="text-slate-400 font-bold">حالة الحساب:</span>
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 font-bold text-[10px] border border-emerald-500/30">
                             <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                            نشط ومصرح له
+                            {isEnterpriseMode ? 'مربوط بالمؤسسة' : 'محلي نشط'}
                           </span>
                         </div>
                         <div className="flex items-center justify-between pt-1">
@@ -349,25 +394,6 @@ export const Header: React.FC<HeaderProps> = ({
               );
             })()}
 
-            {/* Action 1: Share App Button */}
-            <button
-              onClick={handleShareApp}
-              className="flex items-center gap-1 px-1.5 sm:px-2 py-0.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-md text-[10px] sm:text-[11px] transition shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
-              title="مشاركة رابط التطبيق مع الآخرين"
-            >
-              <Share2 className="w-3 h-3 text-white" />
-              <span>مشاركة التطبيق</span>
-            </button>
-
-            {/* Action 2: Add Item */}
-            <button
-              onClick={onOpenAddItem}
-              className="flex items-center gap-1 px-2.5 py-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-lg text-xs transition shadow-xs whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">إضافة صنف</span>
-            </button>
-
             {/* Action 2: Tools Menu Dropdown */}
             <div className="relative" ref={dropdownRef}>
               <button
@@ -411,33 +437,14 @@ export const Header: React.FC<HeaderProps> = ({
                   <button
                     onClick={() => {
                       setIsToolsOpen(false);
-                      if (confirm('هل تريد تحديث التطبيق ومزامنة آخر التغييرات؟ سيتم إعادة تحميل الصفحة مع حفظ جميع بياناتك المحلية.')) {
+                      if (confirm('هل تريد إعادة تحميل شاشة التطبيق مع الحفاظ على جميع بياناتك المحفوظة محلياً؟')) {
                         window.location.reload();
                       }
                     }}
                     className="w-full text-right px-3.5 py-2 hover:bg-slate-800 text-emerald-300 hover:text-emerald-200 font-bold flex items-center gap-2 transition"
                   >
                     <RefreshCw className="w-4 h-4 text-emerald-400" />
-                    <span>تحديث ومزامنة التطبيق</span>
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      handleShareApp();
-                      setIsToolsOpen(false);
-                    }}
-                    className="w-full text-right px-3.5 py-2 hover:bg-slate-800 text-slate-200 hover:text-blue-300 font-bold flex items-center gap-2 transition"
-                  >
-                    <Share2 className="w-4 h-4 text-blue-400" />
-                    <span>مشاركة رابط التطبيق</span>
-                  </button>
-
-                  <button
-                    onClick={handleDownloadSingleHTML}
-                    className="w-full text-right px-3.5 py-2 hover:bg-slate-800 text-slate-200 hover:text-teal-300 font-bold flex items-center gap-2 transition"
-                  >
-                    <Code className="w-4 h-4 text-teal-400" />
-                    <span>تحميل ملف HTML المدمج</span>
+                    <span>تحديث وإعادة تحميل الشاشة</span>
                   </button>
 
                   <button
@@ -448,7 +455,7 @@ export const Header: React.FC<HeaderProps> = ({
                     className="w-full text-right px-3.5 py-2 hover:bg-slate-800 text-slate-200 hover:text-emerald-300 font-bold flex items-center gap-2 transition"
                   >
                     <Download className="w-4 h-4 text-emerald-400" />
-                    <span>تصدير نسخة احتياطية</span>
+                    <span>تصدير ومشاركة نسخة احتياطية</span>
                   </button>
 
                   <button

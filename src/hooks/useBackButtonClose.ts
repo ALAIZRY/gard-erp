@@ -1,8 +1,12 @@
 import { useEffect, useRef } from 'react';
 
+// Global stack tracking open modals in hierarchical order
+const activeModalStack: string[] = [];
+let isProgrammaticHistoryBack = false;
+
 /**
  * Custom hook to intercept phone/browser back button presses when a modal, popup, or camera scanner is open.
- * Closes the modal instead of navigating back to previous tab/page.
+ * Closes the topmost active modal instead of navigating back to previous tab/page or closing parent modals.
  */
 export function useBackButtonClose(isOpen: boolean, onClose: () => void) {
   const onCloseRef = useRef(onClose);
@@ -12,6 +16,7 @@ export function useBackButtonClose(isOpen: boolean, onClose: () => void) {
     if (!isOpen) return;
 
     const modalId = 'modal_' + Math.random().toString(36).substring(2, 9);
+    activeModalStack.push(modalId);
 
     // 1. Push a temporary history entry for this modal
     try {
@@ -28,12 +33,20 @@ export function useBackButtonClose(isOpen: boolean, onClose: () => void) {
 
     // 2. Handle popstate (mobile/browser back button pressed)
     const handlePopState = () => {
-      closedByPopstate = true;
-      // Mark as handled so App.tsx tab popstate handler ignores tab change
+      // If this popstate was dispatched because a child modal called window.history.back() programmatically, ignore it!
+      if (isProgrammaticHistoryBack) {
+        return;
+      }
+
       (window as any).__modalHandledPopState = true;
 
-      if (onCloseRef.current) {
-        onCloseRef.current();
+      // Only close if this modal is currently at the top of the modal stack
+      if (activeModalStack.length > 0 && activeModalStack[activeModalStack.length - 1] === modalId) {
+        closedByPopstate = true;
+        activeModalStack.pop();
+        if (onCloseRef.current) {
+          onCloseRef.current();
+        }
       }
     };
 
@@ -42,13 +55,23 @@ export function useBackButtonClose(isOpen: boolean, onClose: () => void) {
     return () => {
       window.removeEventListener('popstate', handlePopState);
 
-      // 3. If modal was closed via UI (X button, save, backdrop click) rather than back button,
+      // Remove from stack if still present
+      const stackIndex = activeModalStack.indexOf(modalId);
+      if (stackIndex !== -1) {
+        activeModalStack.splice(stackIndex, 1);
+      }
+
+      // 3. If modal was closed via UI (X button, save, camera detect, backdrop click) rather than back button,
       // revert the history entry we pushed so history stack stays clean.
       if (!closedByPopstate) {
         try {
           if (window.history.state && window.history.state.modalId === modalId) {
             (window as any).__modalHandledPopState = true;
+            isProgrammaticHistoryBack = true;
             window.history.back();
+            setTimeout(() => {
+              isProgrammaticHistoryBack = false;
+            }, 100);
           }
         } catch (e) {
           // ignore

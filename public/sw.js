@@ -1,9 +1,13 @@
-const CACHE_NAME = 'rama-pharmacy-cache-v3';
+const CACHE_NAME = 'rama-pharmacy-cache-v4';
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.json',
-  './pwa-icon.svg'
+  './pwa-icon.svg',
+  './pwa-192x192.png',
+  './pwa-512x512.png',
+  './pwa-maskable-512x512.png',
+  './apple-touch-icon.png'
 ];
 
 // Install Event: Safe Pre-caching with Graceful Error Handling
@@ -40,12 +44,13 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
   const url = event.request.url;
-  // Bypass service worker interception for Vite dev server, source files, and hot reload modules
+  // Bypass service worker interception for Vite dev server, source files, API routes, and hot reload modules
   if (
     url.includes('/@vite/') ||
     url.includes('/@fs/') ||
     url.includes('/src/') ||
     url.includes('/node_modules/') ||
+    url.includes('/api/') ||
     url.includes('?v=') ||
     url.includes('hot-update')
   ) {
